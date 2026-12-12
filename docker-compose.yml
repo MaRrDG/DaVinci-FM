@@ -7,11 +7,17 @@ services:
     env_file: .env
     ports:
       - "127.0.0.1:3015:8080"
+    volumes:
+      # state.json: which servers were playing (resumed after a restart) and their volume.
+      - davinci-data:/data
     mem_limit: 512m
-    # Time to leave voice channels and delete now-playing messages on SIGTERM.
+    # Time to leave voice channels and delete the Live messages on SIGTERM.
     stop_grace_period: 20s
     logging:
       driver: json-file
       options:
         max-size: "10m"
         max-file: "3"
+
+volumes:
+  davinci-data:
