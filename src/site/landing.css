@@ -117,14 +117,26 @@ h2{margin:0;font:400 clamp(1.5rem,5vw,2.2rem)/1.15 "Bungee",Impact,sans-serif}
 
 /* E60 drive-by: a background layer under everything, a pass now and then (script at the end of
    landing.html). The photo faces left, so a left-to-right pass mirrors it. */
-.e60-road{position:fixed;inset:0;overflow:hidden;z-index:-1;pointer-events:none}
-.e60{position:absolute;left:0;bottom:2vh;width:clamp(240px,32vw,500px);visibility:hidden;will-change:transform}
-.e60-car{position:relative}
-.e60.ltr .e60-car{transform:scaleX(-1)}
-.e60-car img{display:block;width:100%;height:auto;opacity:.55;filter:brightness(1.05) saturate(.95);animation:e60-bump .42s ease-in-out infinite alternate}
-.e60-eye{position:absolute;left:11.6%;top:42.5%;width:4.5%;aspect-ratio:1;border-radius:50%;
+.car-road{position:fixed;inset:0;overflow:hidden;z-index:-1;pointer-events:none}
+.car{position:absolute;left:0;bottom:2vh;width:calc(clamp(240px,32vw,500px) * var(--size,1));visibility:hidden;will-change:transform;pointer-events:auto;cursor:pointer}
+.car-body{position:relative}
+.car.ltr .car-body{transform:scaleX(-1)}
+.car-body img{display:block;width:100%;height:auto;opacity:.55;filter:brightness(1.05) saturate(.95);animation:car-bump .42s ease-in-out infinite alternate}
+.car:hover .car-body img{opacity:.8}
+.car-eye{position:absolute;left:11.6%;top:42.5%;width:4.5%;aspect-ratio:1;border-radius:50%;
   background:radial-gradient(circle,#fffbe8 0 30%,rgba(255,236,170,.55) 45%,transparent 70%);
-  box-shadow:0 0 18px 6px rgba(255,230,160,.35);animation:e60-eyes 1.6s ease-in-out infinite alternate}
-@keyframes e60-bump{from{transform:translateY(0)}to{transform:translateY(-2px)}}
-@keyframes e60-eyes{from{opacity:.55}to{opacity:1}}
-@media (max-width:420px),(prefers-reduced-motion:reduce){.e60-road{display:none}}
+  box-shadow:0 0 18px 6px rgba(255,230,160,.35);animation:car-eyes 1.6s ease-in-out infinite alternate}
+@keyframes car-bump{from{transform:translateY(0)}to{transform:translateY(-2px)}}
+@keyframes car-eyes{from{opacity:.55}to{opacity:1}}
+/* Lei on click: paper notes in the colours of the real ones, drawn here, plus the line. */
+.leu{position:fixed;z-index:50;pointer-events:none;width:58px;height:30px;border-radius:3px;
+  display:flex;align-items:center;justify-content:center;gap:3px;color:#1b1406;
+  box-shadow:inset 0 0 0 2px rgba(255,255,255,.35),inset 0 0 0 4px rgba(0,0,0,.12),0 2px 6px rgba(0,0,0,.45);
+  font:800 13px/1 "Manrope",system-ui,sans-serif}
+.leu em{font-style:normal;font-size:15px}.leu small{font-size:8px;letter-spacing:.08em}
+.nasu{position:fixed;z-index:51;pointer-events:none;transform:translate(-50%,-50%);white-space:nowrap;
+  font:400 clamp(1.6rem,4vw,2.6rem)/1 "Bungee","Manrope",sans-serif;color:#f3d27a;
+  text-shadow:0 2px 0 #6b4a10,0 0 18px rgba(255,210,120,.55);animation:nasu 2.2s ease-out forwards}
+@keyframes nasu{0%{opacity:0;transform:translate(-50%,-30%) scale(.7)}12%{opacity:1;transform:translate(-50%,-50%) scale(1.08)}
+  25%{transform:translate(-50%,-50%) scale(1)}80%{opacity:1}100%{opacity:0;transform:translate(-50%,-90%)}}
+@media (max-width:420px),(prefers-reduced-motion:reduce){.car-road{display:none}}
