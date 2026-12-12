@@ -350,6 +350,9 @@ version = "1"
 features = ["v4"]
 optional = true
 
+[target.'cfg(target_os = "linux")'.dependencies.libc]
+version = "0.2"
+
 [dev-dependencies.byteorder]
 version = "1"
 

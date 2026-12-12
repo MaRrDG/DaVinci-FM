@@ -89,6 +89,7 @@ impl Mixer {
             dave_protocol_version,
             udp_rx: udp_receiver_tx,
             udp_tx,
+            pacer: None,
         };
 
         #[cfg(not(feature = "receive"))]
@@ -98,6 +99,7 @@ impl Mixer {
             dave_session,
             dave_protocol_version,
             udp_tx,
+            pacer: None,
         };
 
         out.conn_active = Some(fake_conn);

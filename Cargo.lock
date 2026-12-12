@@ -3231,8 +3231,6 @@ dependencies = [
 [[package]]
 name = "songbird"
 version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "371362adce10df3244fbf93475ac53391aedd425482f160a9dbb3e042577de8b"
 dependencies = [
  "aead",
  "aes-gcm",
@@ -3249,6 +3247,7 @@ dependencies = [
  "enum-map",
  "flume",
  "futures",
+ "libc",
  "nohash-hasher",
  "nonmax",
  "opus2",

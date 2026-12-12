@@ -226,6 +226,7 @@ impl Connection {
             crypto_state: chosen_crypto.into(),
             #[cfg(feature = "receive")]
             udp_rx: udp_receiver_msg_tx,
+            pacer: crate::driver::pacer::Stream::new(&udp_tx),
             udp_tx,
         };
 

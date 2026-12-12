@@ -23,6 +23,21 @@ pub struct MixerConnection {
     #[cfg(feature = "receive")]
     pub udp_rx: Sender<UdpRxMessage>,
     pub udp_tx: UdpSocket,
+    /// DaVinci FM patch: paced sender for voice packets (`None`: send directly).
+    pub pacer: Option<crate::driver::pacer::Stream>,
+}
+
+impl MixerConnection {
+    /// DaVinci FM patch: voice packets leave through the pacer when it is enabled.
+    #[inline]
+    pub fn send_voice(&self, packet: &[u8]) -> std::io::Result<()> {
+        if let Some(pacer) = &self.pacer {
+            pacer.send(packet);
+        } else {
+            self.udp_tx.send(packet)?;
+        }
+        Ok(())
+    }
 }
 
 pub enum MixerMessage {

@@ -3,6 +3,7 @@
 mod commands;
 mod config;
 mod handler;
+mod jitter;
 mod nowplaying;
 mod player;
 mod station;
@@ -42,6 +43,17 @@ fn main() -> ExitCode {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
+
+    // Diagnostic: how late packets leave this host, with and without the UDP pacer.
+    if std::env::args().nth(1).as_deref() == Some("--jitter-test") {
+        return match jitter::parse_secs(std::env::args().nth(2).as_deref()) {
+            Ok(secs) => jitter::run(secs),
+            Err(e) => {
+                eprintln!("usage: davinci-fm --jitter-test [seconds]: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
 
     let config = match Config::from_env() {
         Ok(c) => Arc::new(c),
@@ -105,6 +117,16 @@ async fn run(config: Arc<Config>) -> ExitCode {
         info!("bye");
         return ExitCode::SUCCESS;
     }
+
+    // Voice packets are sent by songbird's pacer threads (README: "Jitter workaround").
+    let pacer = songbird::driver::pacer::config();
+    info!(
+        enabled = pacer.enabled,
+        delay_ms = pacer.delay.as_millis() as u64,
+        threads = pacer.threads,
+        pinned_cpus = %pacer.cpu_list(),
+        "UDP pacer (jitter workaround, DFM_PACER=0 disables)"
+    );
 
     let handler = Handler {
         player: player.clone(),

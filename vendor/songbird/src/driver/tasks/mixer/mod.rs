@@ -710,13 +710,13 @@ impl Mixer {
             // Test mode: send unencrypted (compressed) packets to local receiver.
             drop(tx.send(packet.to_vec().into()));
         } else {
-            conn.udp_tx.send(packet)?;
+            conn.send_voice(packet)?;
         }
 
         #[cfg(not(test))]
         {
             // Normal operation: send encrypted payload to UDP Tx task.
-            conn.udp_tx.send(packet)?;
+            conn.send_voice(packet)?;
         }
 
         Ok(())

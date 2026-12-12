@@ -10,6 +10,8 @@ ENV LIBOPUS_NO_PKG=1 \
     LIBOPUS_STATIC=1
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
+# Patched songbird ([patch.crates-io], see vendor/SONGBIRD_PATCH.md).
+COPY vendor ./vendor
 COPY src ./src
 COPY docs ./docs
 COPY assets ./assets

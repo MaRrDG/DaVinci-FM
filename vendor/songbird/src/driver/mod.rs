@@ -16,6 +16,7 @@ mod crypto;
 #[cfg(feature = "receive")]
 mod decode_mode;
 mod mix_mode;
+pub mod pacer;
 pub mod retry;
 mod scheduler;
 pub(crate) mod tasks;

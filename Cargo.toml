@@ -41,6 +41,10 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
     "ansi",
 ] }
 
+# songbird 0.6.1 plus the UDP pacer patch, see vendor/SONGBIRD_PATCH.md.
+[patch.crates-io]
+songbird = { path = "vendor/songbird" }
+
 [profile.release]
 opt-level = "s"
 lto = true

@@ -56,7 +56,22 @@ See [`.env.example`](.env.example).
 | `SITE_URL` | `https://davinci-fm.mario-theodor.ro` | Used in `/help` links. |
 | `CONTACT` | unset | Contact line on `/terms` and `/privacy`. |
 | `MAX_ACTIVE_GUILDS` | `0` | Max servers playing at once (0 = unlimited). |
+| `DFM_PACER` | `1` | `0` turns the UDP pacer off (see [Jitter workaround](#jitter-workaround)). |
+| `DFM_PACER_DELAY_MS` | `300` | Pacer playout delay in ms (20 to 5000). |
+| `DFM_PACER_THREADS` | `min(4, cores)` | Pacer sender threads (1 to 16). |
 | `RUST_LOG` | `info` | tracing filter. |
+
+## Jitter workaround
+
+The VPS hypervisor freezes single vCPUs for 50 to 170 ms at a time. Stock songbird sends every voice packet from one thread, so each freeze was heard as a stutter followed by sped-up audio while it caught up. This build uses a patched songbird (`vendor/songbird`, see [`vendor/SONGBIRD_PATCH.md`](vendor/SONGBIRD_PATCH.md)): finished packets go to a pacer that sends them `DFM_PACER_DELAY_MS` (default 300 ms) later on an even 20 ms grid, from a small pool of threads pinned to different CPUs. All vCPUs are rarely frozen at the same moment, so whichever thread is awake sends on time; the price is 300 ms of extra latency, which a radio stream does not notice.
+
+The bot logs the pacer settings at startup (`UDP pacer ...`). To measure the gain on a host, run the built-in test (no Discord token needed); it prints the lateness distribution of one thread versus the pacer:
+
+```sh
+docker compose run --rm --no-deps davinci-fm --jitter-test 30
+```
+
+`DFM_PACER=0` restores stock behaviour.
 
 ## Deploy (contabo-vps)
 
