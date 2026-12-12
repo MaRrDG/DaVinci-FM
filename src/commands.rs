@@ -30,11 +30,10 @@ pub mod names {
     pub const DEDICATION: &str = "dedicatie";
     pub const FOR: &str = "pentru";
     pub const MESSAGE: &str = "mesaj";
-    pub const DEDICATIONS: &str = "dedicatii";
     pub const STATE: &str = "stare";
     /// Values of the `stare` choices.
-    pub const ON: &str = "pornite";
-    pub const OFF: &str = "oprite";
+    pub const ON: &str = "on";
+    pub const OFF: &str = "off";
 }
 
 fn command(name: &str, description: Key) -> CreateCommand {
@@ -62,22 +61,18 @@ pub fn definitions() -> Vec<CreateCommand> {
                 .required(true),
         ),
         command(names::DEDICATION, Key::CmdDedication)
-            .add_option(option(CommandOptionType::User, names::FOR, Key::OptFor).required(true))
+            .add_option(option(CommandOptionType::User, names::FOR, Key::OptFor))
             .add_option(
                 option(CommandOptionType::String, names::MESSAGE, Key::OptMessage)
                     .set_autocomplete(true)
                     .min_length(1)
                     // Owners may write up to 200; everyone else is held to 80 by the filter.
-                    .max_length(moderation::OWNER_MAX_TEXT_CHARS as u16)
-                    .required(true),
-            ),
-        command(names::DEDICATIONS, Key::CmdDedications)
-            .default_member_permissions(Permissions::MANAGE_GUILD)
+                    .max_length(moderation::OWNER_MAX_TEXT_CHARS as u16),
+            )
             .add_option(
                 option(CommandOptionType::String, names::STATE, Key::OptState)
                     .add_string_choice(i18n::plain(Key::StateOn), names::ON)
-                    .add_string_choice(i18n::plain(Key::StateOff), names::OFF)
-                    .required(true),
+                    .add_string_choice(i18n::plain(Key::StateOff), names::OFF),
             ),
     ]
 }
@@ -95,7 +90,6 @@ pub async fn handle(
         names::HELP => help(ctx, cmd, config).await,
         names::VOLUME => volume(ctx, cmd, player).await,
         names::DEDICATION => dedicate(ctx, cmd, player, config).await,
-        names::DEDICATIONS => dedications(ctx, cmd, player).await,
         other => {
             debug!(command = other, "unknown command");
             Ok(())
@@ -422,11 +416,28 @@ async fn dedicate(
         return reply(ctx, cmd, &i18n::say(Key::GuildOnly, &[])).await;
     };
     let say = |key: Key| i18n::say(key, &[]);
+    // `/dedicatie stare:on|off`: the server switch (admins and owners).
+    if str_option(cmd, names::STATE).is_some() {
+        return dedications(ctx, cmd, player, config).await;
+    }
+    let has_target = cmd.data.options.iter().any(|o| o.name == names::FOR);
+    let has_message = str_option(cmd, names::MESSAGE).is_some();
     if !player.board().switches().enabled {
         return reply(ctx, cmd, &say(Key::DedicationsOffGlobal)).await;
     }
     if !player.store().dedications(guild_id.get()) {
         return reply(ctx, cmd, &say(Key::DedicationsOffHere)).await;
+    }
+    // Plain `/dedicatie`: what is being read out on this server right now.
+    if !has_target && !has_message {
+        let text = match player.current_dedication(guild_id).await {
+            Some(line) => i18n::say(Key::DedicationNow, &[("d", &line)]),
+            None => say(Key::DedicationNowNone),
+        };
+        return reply(ctx, cmd, &text).await;
+    }
+    if !has_target || !has_message {
+        return reply(ctx, cmd, &say(Key::DedicationUsage)).await;
     }
 
     // Target: a human member of this guild.
@@ -495,17 +506,18 @@ async fn dedications(
     ctx: &Context,
     cmd: &CommandInteraction,
     player: &Arc<Player>,
+    config: &Config,
 ) -> serenity::Result<()> {
     let Some(guild_id) = cmd.guild_id else {
         return reply(ctx, cmd, &i18n::say(Key::GuildOnly, &[])).await;
     };
-    // Discord hides the command from members without Manage Server; check anyway, since
-    // server admins can override command permissions.
-    let allowed = cmd
-        .member
-        .as_ref()
-        .and_then(|m| m.permissions)
-        .is_some_and(|p| p.manage_guild());
+    // Server admins (Manage Server) and the bot owners may flip the switch.
+    let allowed = config.is_owner(cmd.user.id.get())
+        || cmd
+            .member
+            .as_ref()
+            .and_then(|m| m.permissions)
+            .is_some_and(|p| p.manage_guild());
     let on = match str_option(cmd, names::STATE) {
         Some(names::ON) if allowed => true,
         Some(names::OFF) if allowed => false,
@@ -573,15 +585,7 @@ mod tests {
         let names: Vec<&str> = cmds.iter().filter_map(|c| c["name"].as_str()).collect();
         assert_eq!(
             names,
-            [
-                "radio",
-                "stop",
-                "acum",
-                "ajutor",
-                "volum",
-                "dedicatie",
-                "dedicatii"
-            ]
+            ["radio", "stop", "acum", "ajutor", "volum", "dedicatie"]
         );
         // No localizations anywhere: every client sees the Romanian names.
         for c in cmds.iter().chain(
@@ -607,8 +611,8 @@ mod tests {
             assert!(!desc.is_empty() && desc.chars().count() <= 100, "{name}");
             let opts = c["options"].as_array().map_or(0, Vec::len);
             let expected = match name {
-                "volum" | "dedicatii" => 1,
-                "dedicatie" => 2,
+                "volum" => 1,
+                "dedicatie" => 3,
                 _ => 0,
             };
             assert_eq!(opts, expected, "{name} options");
@@ -631,23 +635,23 @@ mod tests {
 
         let dedication = &cmds[5];
         assert_eq!(dedication["options"][0]["name"], "pentru");
-        assert_eq!(dedication["options"][0]["required"], true);
+        assert!(dedication["options"][0]
+            .get("required")
+            .is_none_or(|r| r == false));
         let message = &dedication["options"][1];
         assert_eq!(message["name"], "mesaj");
         assert_eq!(message["type"], 3, "free string");
         assert_eq!(message["autocomplete"], true);
-        assert_eq!(message["required"], true);
+        assert!(message.get("required").is_none_or(|r| r == false));
         assert_eq!(message["max_length"], 200);
         assert!(message
             .get("choices")
             .is_none_or(|c| c.as_array().is_none_or(Vec::is_empty)));
 
-        let admin = &cmds[6];
-        assert_eq!(
-            admin["default_member_permissions"],
-            Permissions::MANAGE_GUILD.bits().to_string()
-        );
-        let state = &admin["options"][0];
+        assert!(dedication
+            .get("default_member_permissions")
+            .is_none_or(serde_json::Value::is_null));
+        let state = &dedication["options"][2];
         assert_eq!(state["name"], "stare");
         let choices: Vec<(&str, &str)> = state["choices"]
             .as_array()
@@ -655,7 +659,7 @@ mod tests {
             .iter()
             .map(|c| (c["name"].as_str().unwrap(), c["value"].as_str().unwrap()))
             .collect();
-        assert_eq!(choices, [("pornite", "pornite"), ("oprite", "oprite")]);
+        assert_eq!(choices, [("on", "on"), ("off", "off")]);
     }
 
     #[test]
@@ -691,7 +695,7 @@ mod tests {
             "`/ajutor`",
             "`/volum`",
             "`/dedicatie`",
-            "`/dedicatii`",
+            "`/dedicatie stare:on/off`",
         ] {
             assert!(menu.contains(cmd), "{cmd} missing");
         }

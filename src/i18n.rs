@@ -36,7 +36,7 @@ keys! {
     HelpFooter,
     // Command registration.
     CmdRadio, CmdStop, CmdNow, CmdHelp, CmdVolume, OptLevel,
-    CmdDedication, OptFor, OptMessage, CmdDedications, OptState, StateOn, StateOff,
+    CmdDedication, OptFor, OptMessage, OptState, StateOn, StateOff,
     // User dedications.
     UserDedication, UserDedicationText, PresenceDedication, PresenceDedicationText,
     SitePersonal, Fan,
@@ -46,6 +46,7 @@ keys! {
     RejectLink, RejectMention, RejectDigits, RejectHidden, RejectCaps, RejectSpam, RejectWord,
     RejectLength,
     DedicationsTurnedOn, DedicationsTurnedOff, DedicationsNeedPermission,
+    DedicationNow, DedicationNowNone, DedicationUsage,
 }
 
 impl Key {
@@ -232,7 +233,7 @@ impl Key {
                  `/acum` · ce se aude acum. Ca să știi ce ceri la dedicație.\n\
                  `/volum` · volumul pe server, de la 1 la 150. De la șoaptă la nuntă.\n\
                  `/dedicatie` · o dedicație pentru cineva de pe server, din canalul de voce: alegi din listă sau scrii tu. Una la 2 minute; apare în Live, în statusul botului și pe site. Fără înjurături, fără linkuri, fără reclame. Pentru frați, dușmani și cumnați.\n\
-                 `/dedicatii` · pornește sau oprește dedicațiile (Manage Server). Doar pentru patroni.\n\
+                 `/dedicatie stare:on/off` · pornește sau oprește dedicațiile (Manage Server). Doar pentru patroni.\n\
                  `/ajutor` · meniul ăsta. Pentru cumnatul venit prima oară.",
             ],
             HelpBill => &["Nota de plată: 0 lei. Bacșișul se dă în respect."],
@@ -251,10 +252,9 @@ impl Key {
             CmdDedication => &["Fă o dedicație cuiva de pe server, ca la televizor"],
             OptFor => &["Pentru cine e dedicația"],
             OptMessage => &["Alege din listă sau scrie-ți mesajul (maximum 80 de caractere, fără linkuri)"],
-            CmdDedications => &["Pornește sau oprește dedicațiile pe acest server"],
-            OptState => &["Pornite sau oprite"],
-            StateOn => &["pornite"],
-            StateOff => &["oprite"],
+            OptState => &["on sau off: pornește sau oprește dedicațiile pe server (doar adminii)"],
+            StateOn => &["on"],
+            StateOff => &["off"],
 
             UserDedication => &["Dedicație de la {a} pentru {t}: {m}"],
             UserDedicationText => &["Dedicație de la {a} pentru {t}: „{x}”"],
@@ -275,7 +275,7 @@ impl Key {
                 "Am notat dedicația. Mai sunt {n} înaintea ta, intră la rând.",
             ],
             DedicationsOffHere => &[
-                "Dedicațiile sunt oprite pe acest server. Un admin le poate porni cu `/dedicatii`.",
+                "Dedicațiile sunt oprite pe acest server. Un admin le poate porni cu `/dedicatie stare:on`.",
             ],
             DedicationsOffGlobal => &["Dedicațiile sunt oprite momentan."],
             DedicationNotPlaying => &[
@@ -283,6 +283,14 @@ impl Key {
             ],
             DedicationNotInChannel => &[
                 "Intră în <#{c}> ca să dai o dedicație. Se strigă de la masă, nu din parcare.",
+            ],
+            DedicationNow => &["La microfon acum, pe acest server:
+{d}"],
+            DedicationNowNone => &[
+                "Acum nu se citește nicio dedicație aici. Fă tu una: `/dedicatie pentru:@cineva mesaj:...`",
+            ],
+            DedicationUsage => &[
+                "Pentru dedicație trebuie și `pentru`, și `mesaj`. Doar `/dedicatie` simplu îți arată ce se citește acum.",
             ],
             DedicationTargetBot => &[
                 "Dedicațiile sunt pentru oameni, nu pentru boți. Alege un membru al serverului.",
@@ -613,6 +621,8 @@ mod tests {
                     || [
                         "de", "pe", "la", "un", "nu", "cu", "am", "este", "gata", "canalul",
                         "volum", "acum", "live", "meniu", "linkuri", "pornite", "oprite",
+                        // the owner asked for on/off as the switch values
+                        "on", "off",
                     ]
                     .iter()
                     .any(|w| lower.split(|c: char| !c.is_alphanumeric()).any(|t| t == *w));
@@ -680,7 +690,6 @@ mod tests {
             Key::CmdDedication,
             Key::OptFor,
             Key::OptMessage,
-            Key::CmdDedications,
             Key::OptState,
         ] {
             let n = plain(key).chars().count();

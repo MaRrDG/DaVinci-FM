@@ -885,7 +885,18 @@ impl Player {
         }
     }
 
-    /// `/dedicatii pornite|oprite`. Turning them off removes whatever is up or queued.
+    /// The dedication on this server's Live message right now, as it is shown there.
+    pub async fn current_dedication(&self, guild_id: GuildId) -> Option<String> {
+        let slot = self.slot(guild_id);
+        let slot = slot.lock().await;
+        slot.session.as_ref().and_then(|s| {
+            s.dedications
+                .current()
+                .map(dedication::Dedication::live_line)
+        })
+    }
+
+    /// `/dedicatie stare:on|off`. Turning them off removes whatever is up or queued.
     pub async fn set_dedications(&self, guild_id: GuildId, on: bool) {
         self.store.set_dedications(guild_id.get(), on);
         info!(%guild_id, on, "dedications switched");
