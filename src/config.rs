@@ -3,6 +3,8 @@
 use std::fmt;
 use std::time::Duration;
 
+use crate::upstream::{OpusSettings, MAX_OPUS_BITRATE, MIN_OPUS_BITRATE};
+
 pub const DEFAULT_SITE_URL: &str = "https://davinci-fm.mario-theodor.ro";
 pub const DEFAULT_HTTP_BIND: &str = "0.0.0.0:8080";
 pub const DEFAULT_AUTO_LEAVE_SECS: u64 = 90;
@@ -20,6 +22,8 @@ pub struct Config {
     pub max_active_guilds: usize,
     /// Serve only the website (no Discord connection); the bot runs elsewhere.
     pub web_only: bool,
+    /// Encoder settings for the shared stream (and songbird's own encoder).
+    pub opus: OpusSettings,
 }
 
 // Never print the token.
@@ -34,6 +38,7 @@ impl fmt::Debug for Config {
             .field("site_url", &self.site_url)
             .field("max_active_guilds", &self.max_active_guilds)
             .field("web_only", &self.web_only)
+            .field("opus", &self.opus)
             .finish()
     }
 }
@@ -83,6 +88,25 @@ impl Config {
                 .map_err(|_| format!("MAX_ACTIVE_GUILDS must be a number, got {v:?}"))?,
             None => 0,
         };
+        let mut opus = OpusSettings::default();
+        if let Some(v) = non_empty("DFM_OPUS_BITRATE") {
+            opus.bitrate = v
+                .parse::<u32>()
+                .ok()
+                .filter(|b| (MIN_OPUS_BITRATE..=MAX_OPUS_BITRATE).contains(b))
+                .ok_or_else(|| {
+                    format!(
+                        "DFM_OPUS_BITRATE must be bits per second from {MIN_OPUS_BITRATE} to {MAX_OPUS_BITRATE}, got {v:?}"
+                    )
+                })?;
+        }
+        if let Some(v) = non_empty("DFM_OPUS_COMPLEXITY") {
+            opus.complexity = v
+                .parse::<u8>()
+                .ok()
+                .filter(|c| *c <= 10)
+                .ok_or_else(|| format!("DFM_OPUS_COMPLEXITY must be 0 to 10, got {v:?}"))?;
+        }
         let site_url = non_empty("SITE_URL")
             .unwrap_or_else(|| DEFAULT_SITE_URL.to_owned())
             .trim_end_matches('/')
@@ -97,6 +121,7 @@ impl Config {
             site_url,
             max_active_guilds,
             web_only,
+            opus,
         })
     }
 }
@@ -123,6 +148,20 @@ mod tests {
         assert_eq!(c.site_url, DEFAULT_SITE_URL);
         assert_eq!(c.max_active_guilds, 0);
         assert_eq!(c.contact, None);
+        assert_eq!(c.opus, OpusSettings::default());
+    }
+
+    #[test]
+    fn opus_settings() {
+        let c = cfg(&[
+            ("DISCORD_TOKEN", "t"),
+            ("DFM_OPUS_BITRATE", "64000"),
+            ("DFM_OPUS_COMPLEXITY", "5"),
+        ])
+        .unwrap();
+        assert_eq!((c.opus.bitrate, c.opus.complexity), (64_000, 5));
+        assert!(cfg(&[("DISCORD_TOKEN", "t"), ("DFM_OPUS_BITRATE", "96")]).is_err());
+        assert!(cfg(&[("DISCORD_TOKEN", "t"), ("DFM_OPUS_COMPLEXITY", "11")]).is_err());
     }
 
     #[test]

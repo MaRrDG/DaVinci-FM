@@ -26,9 +26,10 @@ songbird = { version = "0.6.1", default-features = false, features = [
     "serenity",
     "tungstenite",
 ] }
-# songbird requests no codecs by default: MP3 must be enabled here (same 0.5 line songbird uses).
+# The hub decodes the station's MP3 itself (same 0.5 line songbird uses).
 symphonia = { version = "0.5.5", default-features = false, features = ["mp3"] }
-# Same 0.12 line songbird uses, so the client can be handed to songbird's HttpRequest.
+# 44.1 -> 48 kHz in the hub; the version songbird already uses for its own resampling.
+rubato = "0.16"
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
@@ -40,6 +41,9 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
     "fmt",
     "ansi",
 ] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 
 # songbird 0.6.1 plus the UDP pacer patch, see vendor/SONGBIRD_PATCH.md.
 [patch.crates-io]

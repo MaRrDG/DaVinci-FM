@@ -1,4 +1,5 @@
-//! Per-guild playback sessions: join, stream, reconnect, now-playing message, auto-leave.
+//! Per-guild playback sessions: join, play the shared hub stream, now-playing message,
+//! auto-leave. The upstream connection itself (mirrors, reconnects) lives in `hub`.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,22 +12,24 @@ use serenity::all::{
 };
 use serenity::async_trait;
 use songbird::events::{Event, EventContext, EventHandler as VoiceEventHandler, TrackEvent};
-use songbird::input::HttpRequest;
+use songbird::tracks::Track;
 use songbird::{CoreEvent, Songbird};
+use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use crate::config::Config;
-use crate::nowplaying;
+use crate::hub::{self, Hub, HubEvent};
+use crate::nowplaying::NowCache;
 use crate::station::{self, MAX_FAILURES};
 use crate::voice::{self, AutoLeave, Occupant};
 use crate::web::Stats;
 
 /// Interval between `/currentsong` polls while playing.
 const POLL_EVERY: Duration = Duration::from_secs(15);
-/// Playback time after which the failure counter is reset.
-const HEALTHY_AFTER: Duration = Duration::from_secs(60);
+/// Playback time after which a guild's track failure counter is reset.
+const HEALTHY_AFTER: Duration = hub::HEALTHY_AFTER;
 /// Per-guild cooldown for /radio and /stop.
 pub const COMMAND_COOLDOWN: Duration = Duration::from_secs(3);
 
@@ -43,7 +46,8 @@ pub fn http_client() -> reqwest::Result<reqwest::Client> {
 /// One active radio session in a guild.
 pub struct Session {
     id: u64,
-    url_idx: usize,
+    /// For work started by the hub rather than by a gateway event.
+    ctx: Context,
     pub voice_channel: ChannelId,
     text_channel: ChannelId,
     can_post: bool,
@@ -78,7 +82,8 @@ pub enum PlayOutcome {
 
 pub struct Player {
     songbird: Arc<Songbird>,
-    client: reqwest::Client,
+    hub: Arc<Hub>,
+    now_cache: Arc<NowCache>,
     stats: Arc<Stats>,
     auto_leave: Duration,
     max_active: usize,
@@ -94,19 +99,50 @@ fn lock_std<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
 impl Player {
     pub fn new(
         songbird: Arc<Songbird>,
-        client: reqwest::Client,
+        hub: Arc<Hub>,
+        now_cache: Arc<NowCache>,
         stats: Arc<Stats>,
         config: &Config,
     ) -> Self {
         Self {
             songbird,
-            client,
+            hub,
+            now_cache,
             stats,
             auto_leave: config.auto_leave,
             max_active: config.max_active_guilds,
             slots: StdMutex::default(),
             cooldowns: StdMutex::default(),
             next_id: AtomicU64::new(1),
+        }
+    }
+
+    /// Reacts to hub notifications for as long as the hub lives.
+    pub fn watch_hub(self: &Arc<Self>, mut events: UnboundedReceiver<HubEvent>) {
+        let player = Arc::clone(self);
+        tokio::spawn(async move {
+            while let Some(event) = events.recv().await {
+                match event {
+                    HubEvent::GaveUp => player.on_hub_gave_up().await,
+                }
+            }
+        });
+    }
+
+    /// The upstream is down for good: tell every playing guild and leave.
+    async fn on_hub_gave_up(&self) {
+        let slots: Vec<(GuildId, Arc<Mutex<Slot>>)> = lock_std(&self.slots)
+            .iter()
+            .map(|(g, s)| (*g, Arc::clone(s)))
+            .collect();
+        for (guild_id, slot) in slots {
+            let mut slot = slot.lock().await;
+            if let Some(mut session) = self.take(&mut slot) {
+                warn!(%guild_id, "stream unavailable, leaving");
+                let http = session.ctx.http.clone();
+                self.show_unavailable(&http, guild_id, &mut session).await;
+                self.teardown(&http, guild_id, session, false).await;
+            }
         }
     }
 
@@ -237,7 +273,7 @@ impl Player {
         }
         let mut session = Session {
             id,
-            url_idx: station::start_index(guild_id.get()),
+            ctx: ctx.clone(),
             voice_channel,
             text_channel,
             can_post,
@@ -248,7 +284,7 @@ impl Player {
             poller: None,
             leave_timer: None,
         };
-        info!(%guild_id, %voice_channel, mirror = station::mirror(session.url_idx), "starting radio");
+        info!(%guild_id, %voice_channel, "starting radio");
         self.start_stream(ctx, guild_id, &mut session).await;
         self.show_message(&ctx.http, guild_id, &mut session).await;
         session.poller = Some(tokio::spawn(poll_loop(
@@ -330,7 +366,7 @@ impl Player {
         }
     }
 
-    /// Play the session's current URL, replacing any previous track.
+    /// Play the hub stream on the guild's call, replacing any previous track.
     async fn start_stream(
         self: &Arc<Self>,
         ctx: &Context,
@@ -338,14 +374,19 @@ impl Player {
         session: &mut Session,
     ) {
         session.attempt += 1;
-        let url = station::mirror(session.url_idx);
         let Some(call) = self.songbird.get(guild_id) else {
             warn!(%guild_id, "no voice call to play on");
             return;
         };
-        let input = HttpRequest::new(self.client.clone(), url.to_owned());
-        let handle = call.lock().await.play_only_input(input.into());
-        debug!(%guild_id, url, attempt = session.attempt, "stream started");
+        let input = match hub::input(self.hub.subscribe()) {
+            Ok(input) => input,
+            Err(e) => {
+                warn!(%guild_id, error = %e, "cannot build the hub input");
+                return;
+            }
+        };
+        let handle = call.lock().await.play_only(Track::from(input));
+        debug!(%guild_id, attempt = session.attempt, "track started");
 
         let ended = StreamEnded {
             player: Arc::clone(self),
@@ -388,9 +429,8 @@ impl Player {
         // Invalidate this attempt so a second event for the same track is ignored.
         session.attempt += 1;
         session.failures += 1;
-        let failed_url = station::mirror(session.url_idx);
         if session.failures >= MAX_FAILURES {
-            warn!(%guild_id, failures = session.failures, "stream unavailable, giving up");
+            warn!(%guild_id, failures = session.failures, "track keeps ending, giving up");
             if let Some(mut session) = self.take(&mut slot) {
                 self.show_unavailable(&ctx.http, guild_id, &mut session)
                     .await;
@@ -398,10 +438,9 @@ impl Player {
             }
             return;
         }
-        session.url_idx = station::next_index(session.url_idx);
         let delay = station::backoff(session.failures);
         let expected = session.attempt;
-        warn!(%guild_id, url = failed_url, failures = session.failures, retry_in = ?delay, "stream ended, reconnecting");
+        warn!(%guild_id, failures = session.failures, retry_in = ?delay, "track ended, restarting it");
         drop(slot);
 
         let player = Arc::clone(&self);
@@ -642,30 +681,15 @@ async fn poll_loop(player: Arc<Player>, ctx: Context, guild_id: GuildId, session
     let slot_arc = player.slot(guild_id);
     loop {
         interval.tick().await;
-        let url = {
-            let slot = slot_arc.lock().await;
-            match slot.session.as_ref().filter(|s| s.id == session_id) {
-                Some(s) => station::mirror(s.url_idx),
-                None => return,
-            }
-        };
-        let song = match nowplaying::fetch(&player.client, url).await {
-            Ok(Some(song)) => song,
-            Ok(None) => continue,
-            Err(e) => {
-                debug!(%guild_id, url, error = %e, "currentsong fetch failed");
-                continue;
-            }
-        };
+        // One shared, cached lookup for all guilds and the website.
+        let song = player.now_cache.get().await;
         let mut slot = slot_arc.lock().await;
         let Some(session) = slot.session.as_mut().filter(|s| s.id == session_id) else {
             return;
         };
-        // Ignore a result fetched for a URL we already rotated away from.
-        if station::mirror(session.url_idx) != url || session.song.as_deref() == Some(song.as_str())
-        {
+        let Some(song) = song.filter(|s| session.song.as_deref() != Some(s.as_str())) else {
             continue;
-        }
+        };
         debug!(%guild_id, %song, "song changed");
         session.song = Some(song);
         player.show_message(&ctx.http, guild_id, session).await;

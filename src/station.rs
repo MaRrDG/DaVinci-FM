@@ -17,12 +17,6 @@ pub fn mirror(idx: usize) -> &'static str {
     MIRRORS[idx % MIRRORS.len()]
 }
 
-/// Starting mirror for a guild, spreading guilds evenly across mirrors.
-pub fn start_index(guild_id: u64) -> usize {
-    // u64 % small len always fits in usize.
-    (guild_id % MIRRORS.len() as u64) as usize
-}
-
 /// Next mirror after `current` (wraps around).
 pub fn next_index(current: usize) -> usize {
     (current + 1) % MIRRORS.len()
@@ -43,9 +37,30 @@ pub fn backoff(failures: u32) -> Duration {
     Duration::from_secs(secs)
 }
 
+/// Consecutive-failure count after one more upstream connection ended.
+/// A connection that stayed up long enough (`healthy`) starts the count over.
+pub fn failures_after(failures: u32, healthy: bool) -> u32 {
+    if healthy {
+        1
+    } else {
+        failures.saturating_add(1)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failure_count_resets_after_a_healthy_connection() {
+        let mut f = 0;
+        for expected in 1..=MAX_FAILURES {
+            f = failures_after(f, false);
+            assert_eq!(f, expected);
+        }
+        assert_eq!(failures_after(4, true), 1);
+        assert_eq!(failures_after(u32::MAX, false), u32::MAX);
+    }
 
     #[test]
     fn mirrors_are_well_formed() {
@@ -56,18 +71,8 @@ mod tests {
     }
 
     #[test]
-    fn start_index_spreads_guilds() {
-        let mut hits = [0usize; 3];
-        for g in 1_000_000_000_000_000u64..1_000_000_000_000_300 {
-            hits[start_index(g)] += 1;
-        }
-        assert_eq!(hits, [100, 100, 100]);
-        assert!(start_index(u64::MAX) < MIRRORS.len());
-    }
-
-    #[test]
     fn rotation_visits_every_mirror_then_wraps() {
-        let start = start_index(1234567890123456789);
+        let start = 1;
         let mut idx = start;
         let mut seen = vec![mirror(idx)];
         for _ in 1..MIRRORS.len() {

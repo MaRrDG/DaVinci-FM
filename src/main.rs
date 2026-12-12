@@ -3,10 +3,12 @@
 mod commands;
 mod config;
 mod handler;
+mod hub;
 mod jitter;
 mod nowplaying;
 mod player;
 mod station;
+mod upstream;
 mod voice;
 mod web;
 
@@ -81,6 +83,8 @@ async fn run(config: Arc<Config>) -> ExitCode {
     info!(
         version = web::VERSION,
         auto_leave_secs = config.auto_leave.as_secs(),
+        opus_bitrate = config.opus.bitrate,
+        opus_complexity = config.opus.complexity,
         max_active_guilds = config.max_active_guilds,
         "starting DaVinci FM"
     );
@@ -95,12 +99,19 @@ async fn run(config: Arc<Config>) -> ExitCode {
     let stats = Arc::new(Stats::default());
     let songbird = Songbird::serenity();
     let now_cache = Arc::new(nowplaying::NowCache::new(http_client.clone()));
+    // One upstream connection, decode and Opus encode for all guilds (README: "Scaling notes").
+    let (hub, hub_events) = hub::Hub::new(
+        Arc::new(upstream::HttpMp3::new(http_client, config.opus)),
+        hub::IDLE_GRACE,
+    );
     let player = Arc::new(Player::new(
         songbird.clone(),
-        http_client,
+        hub,
+        now_cache.clone(),
         stats.clone(),
         &config,
     ));
+    player.watch_hub(hub_events);
 
     {
         let config = config.clone();

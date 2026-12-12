@@ -564,6 +564,7 @@ dependencies = [
  "axum",
  "pulldown-cmark",
  "reqwest",
+ "rubato",
  "serde_json",
  "serenity",
  "songbird",

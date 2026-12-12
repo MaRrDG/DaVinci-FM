@@ -286,14 +286,12 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
-    /// Hits the real Radio Tequila mirrors: checks `audio/mpeg`, decodes MP3 through
-    /// songbird's own HTTP input + symphonia pipeline, and fetches `/currentsong`.
+    /// Hits the real mirrors: `audio/mpeg` on the stream, and `/currentsong` answers.
+    /// (Decoding is covered by `upstream::tests::live_hub_source_decodes_every_mirror_at_real_time`.)
     /// Run with `cargo test -- --ignored --nocapture`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore]
     async fn live_stream_and_currentsong() {
-        use songbird::input::{codecs, Input, LiveInput};
-
         let client = crate::player::http_client().unwrap();
         for &url in crate::station::MIRRORS {
             let resp = client.get(url).send().await.unwrap();
@@ -306,36 +304,8 @@ mod tests {
                 .to_owned();
             assert!(ct.contains("audio/mpeg"), "{url}: content-type {ct}");
             drop(resp);
-
-            let input: Input =
-                songbird::input::HttpRequest::new(client.clone(), url.to_owned()).into();
-            let input = input
-                .make_playable_async(codecs::get_codec_registry(), codecs::get_probe())
-                .await
-                .unwrap_or_else(|e| panic!("{url}: not playable: {e:?}"));
-            let Input::Live(LiveInput::Parsed(mut parsed), _) = input else {
-                panic!("{url}: input not parsed");
-            };
-            let (frames, rate) = tokio::task::spawn_blocking(move || {
-                let mut frames = 0usize;
-                let mut rate = 0u32;
-                for _ in 0..50 {
-                    let packet = parsed.format.next_packet().unwrap();
-                    if packet.track_id() != parsed.track_id {
-                        continue;
-                    }
-                    let decoded = parsed.decoder.decode(&packet).unwrap();
-                    frames += decoded.frames();
-                    rate = decoded.spec().rate;
-                }
-                (frames, rate)
-            })
-            .await
-            .unwrap();
-            assert!(frames > 0, "{url}: no audio decoded");
-
             let song = fetch(&client, url).await.unwrap();
-            println!("{url}: decoded {frames} frames @ {rate} Hz, now playing {song:?}");
+            println!("{url}: {ct}, now playing {song:?}");
         }
     }
 }
