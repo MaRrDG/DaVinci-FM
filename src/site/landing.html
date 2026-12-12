@@ -111,7 +111,7 @@ var car=document.querySelector(".car");if(!car||!car.animate)return;
 if(matchMedia("(prefers-reduced-motion: reduce)").matches)return;
 var img=car.querySelector("img"),eye=car.querySelector(".car-eye");
 /* size: share of the E60's width; eye: headlight position in the photo, in % */
-var CARS=[{src:"/e60.png",size:1,eye:[11.6,42.5]},{src:"/e39.png",size:.97,eye:[11,47]},{src:"/golf4.png",size:.72,eye:[4.5,52]}];
+var CARS=[{src:"/e60.png",size:1,eye:[11.6,42.5]},{src:"/e39.png",size:.97,eye:[11,47]},{src:"/golf4.png?v=2",size:.72,eye:[4.5,52]}];
 var busy=false,last=-1;
 function pick(){var i;do{i=Math.floor(Math.random()*CARS.length)}while(i===last&&CARS.length>1);last=i;return CARS[i]}
 function pass(){
