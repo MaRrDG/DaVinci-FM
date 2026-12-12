@@ -63,6 +63,22 @@ use core::{
 use flume::{r#async::RecvFut, SendError, Sender};
 /// Opus encoder bitrate settings.
 pub use opus2::{self as opus, Bitrate};
+
+// DaVinci FM patch (vendor/SONGBIRD_PATCH.md): complexity of the mixer's Opus encoder.
+static OPUS_COMPLEXITY: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(10);
+
+/// Sets the Opus complexity (0 to 10, libopus default 10) used by encoders of drivers
+/// created from now on. Lower values cost less CPU per encoded frame.
+pub fn set_opus_complexity(complexity: u8) {
+    OPUS_COMPLEXITY.store(
+        i32::from(complexity.min(10)),
+        core::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+pub(crate) fn opus_complexity() -> i32 {
+    OPUS_COMPLEXITY.load(core::sync::atomic::Ordering::Relaxed)
+}
 #[cfg(feature = "builtin-queue")]
 use std::time::Duration;
 #[allow(unused_imports)]
