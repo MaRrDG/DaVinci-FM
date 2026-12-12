@@ -118,12 +118,22 @@ struct PageSpec<'a> {
     path: &'a str,
     css: &'a str,
     body: &'a str,
+    /// Show the contact line in the footer (legal pages only, never the landing page).
+    contact: bool,
 }
 
 fn page(site: &Site, spec: &PageSpec<'_>) -> String {
     let invite = escape_html(INVITE_URL);
     let site_url = escape_html(&site.url);
-    let contact = escape_html(&site.contact);
+    let contact = if spec.contact {
+        format!(
+            "<p>{}</p>
+",
+            escape_html(&site.contact)
+        )
+    } else {
+        String::new()
+    };
     let head = fill(
         HEAD_HTML,
         &[
@@ -136,7 +146,10 @@ fn page(site: &Site, spec: &PageSpec<'_>) -> String {
         ],
     );
     let body = fill(spec.body, &[("INVITE", &invite)]);
-    let foot = fill(FOOT_HTML, &[("INVITE", &invite), ("CONTACT", &contact)]);
+    let foot = fill(
+        FOOT_HTML,
+        &[("INVITE", &invite), ("CONTACT_LINE", &contact)],
+    );
     format!("{head}{body}{foot}")
 }
 
@@ -175,6 +188,7 @@ impl Pages {
                     path,
                     css: &doc_css,
                     body: &body,
+                    contact: true,
                 },
             )
         };
@@ -188,6 +202,7 @@ impl Pages {
                     path: "/",
                     css: &landing_css,
                     body: LANDING_HTML,
+                    contact: false,
                 },
             ),
             terms: doc("DaVinci FM · Terms of Service", "/terms", TERMS_MD),
@@ -207,6 +222,7 @@ impl Pages {
                             "<h1>404</h1><p>Pagina asta nu există, barosane. <a href=\"/\">Înapoi în club</a></p>",
                         )],
                     ),
+                    contact: false,
                 },
             ),
         }
@@ -412,7 +428,6 @@ mod tests {
         for p in [&pages.terms, &pages.privacy, &pages.index] {
             assert!(p.starts_with("<!DOCTYPE html>"));
             assert!(p.contains("<h1>") || p.contains("<h1 "));
-            assert!(p.contains("ops@example.com"));
             assert!(!p.contains(CONTACT_PLACEHOLDER));
             assert!(!p.contains("{{"), "unfilled placeholder");
             assert!(
@@ -421,6 +436,16 @@ mod tests {
             assert!(p.contains("rel=\"icon\" type=\"image/jpeg\" href=\"/logo.jpg\""));
             assert!(p.contains("href=\"/terms\"") && p.contains("href=\"/privacy\""));
             assert!(p.contains("Făcut cu valoare în România"));
+        }
+        // The contact is shown on the legal pages only.
+        for p in [&pages.terms, &pages.privacy] {
+            assert!(p.contains("ops@example.com"));
+        }
+        for p in [&pages.index, &pages.not_found] {
+            assert!(
+                !p.contains("ops@example.com"),
+                "contact outside legal pages"
+            );
         }
         // The source station is named only in the Terms of Service.
         for p in [&pages.privacy, &pages.index, &pages.not_found] {
@@ -457,8 +482,10 @@ mod tests {
             .privacy
             .contains("Contact: see the bot&#39;s Discord profile"));
         assert!(pages
-            .index
+            .terms
             .contains("Contact: see the bot&#39;s Discord profile"));
+        assert!(!pages.index.contains("Contact:"));
+        assert!(!pages.not_found.contains("Contact:"));
     }
 
     #[test]
