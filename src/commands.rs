@@ -447,9 +447,9 @@ async fn dedicate(
             debug!(%guild_id, preset = message.is_preset(), "dedication message accepted");
             message
         }
-        Err(why) => {
-            debug!(%guild_id, user_id = %cmd.user.id, ?why, "dedication text refused");
-            return reply(ctx, cmd, &say(why.key())).await;
+        Err(refused) => {
+            debug!(%guild_id, user_id = %cmd.user.id, why = ?refused.why, rule = refused.rule, "dedication text refused");
+            return reply(ctx, cmd, &say(refused.why.key())).await;
         }
     };
 

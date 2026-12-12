@@ -138,6 +138,7 @@ impl Config {
             enabled: switch("DEDICATIONS"),
             presence: switch("DEDICATIONS_IN_PRESENCE"),
             site: switch("DEDICATIONS_ON_SITE"),
+            public_text: switch("DEDICATIONS_PUBLIC_TEXT"),
         };
         let site_url = non_empty("SITE_URL")
             .unwrap_or_else(|| DEFAULT_SITE_URL.to_owned())
@@ -204,6 +205,9 @@ mod tests {
         assert_eq!(c.state_file, PathBuf::from("/tmp/s.json"));
         assert_eq!(c.muted_leave, Duration::from_secs(30));
         assert!(c.dedications.enabled && !c.dedications.presence && !c.dedications.site);
+        assert!(c.dedications.public_text);
+        let c = cfg(&[("DISCORD_TOKEN", "t"), ("DEDICATIONS_PUBLIC_TEXT", "0")]).unwrap();
+        assert!(!c.dedications.public_text && c.dedications.presence && c.dedications.site);
         let c = cfg(&[("DISCORD_TOKEN", "t"), ("DEDICATIONS", "0")]).unwrap();
         assert!(!c.dedications.enabled);
         assert!(cfg(&[("DISCORD_TOKEN", "t"), ("MUTED_LEAVE_SECS", "x")]).is_err());

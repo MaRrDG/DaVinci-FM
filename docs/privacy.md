@@ -19,13 +19,13 @@ The bot keeps one small file on its server, with one entry per Discord server th
 The channel IDs are deleted when the session ends (`/stop`, the bot leaving an empty channel, being disconnected, a stream failure). The whole entry is deleted when the bot is removed from the server. No user IDs, names or message texts are written to this file.
 
 ## 3. Dedications
-A dedication is shown in the "Live" message of the server it was sent in, for a few minutes. A message of your own (anything other than one of the house lines) is checked by an automatic filter and never leaves that server.
+A dedication is shown in the "Live" message of the server it was sent in, for a few minutes. A message of your own (anything other than one of the house lines) is first checked by an automatic filter (no obscene words, insults, links, advertising or phone numbers); a refused text is not shown anywhere and not kept.
 
-Outside that server, only a reduced form can appear: the two display names cut down to letters, spaces and hyphens (or "un fan" when nothing usable is left) and the house line, or, for a message of your own, only a neutral note that it had a personal message (never its text). This form may be shown:
-- in the bot's Discord status, for a few minutes;
+Outside that server, only a reduced form can appear: the two display names cut down to letters, spaces and hyphens and checked by the same filter (or "un fan" when nothing usable is left), and the message: the house line, or your own text once it passed the filter. This form may be shown publicly:
+- in the bot's Discord status, for about 2 minutes;
 - on the bot's website, in a list of the last 10 dedications. The website shows a **table number** derived from the server, never the server's name or ID.
 
-This list exists in memory only: an entry disappears when 10 newer ones arrive or when the bot restarts. Server admins can turn dedications off with `/dedicatii`, which also removes that server's entries from the status queue and the website. To prevent abuse, the bot remembers in memory for a few minutes which user ID sent a dedication (rate limit).
+This list exists in memory only: an entry disappears when 10 newer ones arrive or when the bot restarts. Server admins can turn dedications off with `/dedicatii`, which also removes that server's entries from the status and the website. The bot operator can turn own texts off for public display (`DEDICATIONS_PUBLIC_TEXT=0`), in which case only the names and a neutral note appear outside the server. To prevent abuse, the bot remembers in memory for a few minutes which user ID sent a dedication (rate limit).
 
 ## 4. Data the bot does NOT collect
 - It does not read message content (no Message Content intent).

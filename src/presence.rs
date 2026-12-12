@@ -110,12 +110,12 @@ impl Clock {
 mod tests {
     use super::*;
     use crate::dedication::{Board, Message, PublicDedication, PublicLine, Switches};
-    use crate::i18n;
 
     const S: fn(u64) -> Duration = Duration::from_secs;
 
     fn public(from: &str) -> PublicDedication {
-        PublicDedication::new(from, "Hochland", PublicLine::Preset(&i18n::PRESETS[0]))
+        // Template only: these tests are about timing, not the message.
+        PublicDedication::new(from, "Hochland", PublicLine::Personal)
     }
 
     /// Drives the clock and the board like the status loop does, at `now`; returns the
@@ -263,7 +263,7 @@ mod tests {
         assert_eq!(step(&mut clock, &off, t0).as_deref(), Some("house"));
         assert!(!clock.showing_dedication());
 
-        // Own text keeps its public form: names and template only.
+        // Approved own text goes into the status when it fits.
         let d = crate::dedication::Dedication::new(
             "Mario",
             "Hochland",
@@ -274,7 +274,7 @@ mod tests {
         board.accept(1, 10, &d.public, t0, 0);
         assert_eq!(
             step(&mut clock, &board, t0).as_deref(),
-            Some("Dedicație pentru Hochland de la Mario")
+            Some("Dedicație pentru Hochland de la Mario: ne vedem diseara la masa")
         );
     }
 }

@@ -774,7 +774,10 @@ mod tests {
         assert_eq!(list[0]["at"], 2_000, "newest first");
         assert_eq!(list[1]["from"], "Mario");
         assert_eq!(list[1]["to"], "Sorinel");
-        assert_eq!(list[1]["line"], i18n::plain(i18n::Key::SitePersonal));
+        assert_eq!(
+            list[1]["line"], "textul meu liber",
+            "approved own text is public"
+        );
         assert_eq!(list[0]["line"], i18n::PRESETS[0].text());
         assert_eq!(list[1]["table"], dedication::table_number(111));
         for entry in list {
@@ -788,8 +791,7 @@ mod tests {
             let table = entry["table"].as_u64().unwrap();
             assert!((1..=40).contains(&table));
         }
-        // Free text never leaves the guild; markup, mentions and ids never get out.
-        assert!(!body.contains("textul meu liber"));
+        // Markup, mentions and ids never get out.
         for bad in ["<", ">", "@", "\\\"", "111", "222"] {
             assert!(!body.contains(bad), "{bad} in {body}");
         }

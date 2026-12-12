@@ -1,24 +1,26 @@
-//! User dedications (`/dedicatie`): message classification, autocomplete, text filter,
-//! public-safe names, limits and queues.
+//! User dedications (`/dedicatie`): message classification, autocomplete, public-safe
+//! names, limits and queues. Content checks live in `moderation`.
 //!
 //! A dedication's message is either one of the house [`Preset`] lines (typed or picked
-//! from the autocomplete suggestions) or the user's own text. It is shown in three places
-//! with different rules:
-//! * the guild's own Live message: display names and the message; own text only after it
-//!   passed [`filter_text`];
+//! from the autocomplete suggestions) or the user's own text, which must pass
+//! [`moderation::approve`]. It is shown in three places:
+//! * the guild's own Live message: display names and the message;
 //! * the bot's global presence and the website: only a [`PublicDedication`], which by
-//!   construction holds nothing but two [`SafeName`]s and a [`PublicLine`]: a preset line,
-//!   or the bare fact that there was a personal message. There is no way to put
-//!   user-written text into it.
+//!   construction holds two [`SafeName`]s and a [`PublicLine`]: a preset line, an
+//!   [`Approved`] text (the only way user text gets out), or, with
+//!   `DEDICATIONS_PUBLIC_TEXT=0`, the bare fact that there was a personal message.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::i18n::{self, Key, Preset};
+pub use crate::moderation::MAX_TEXT_CHARS;
+use crate::moderation::{self, Approved, Refused};
 
-/// Longest accepted own text, in characters.
-pub const MAX_TEXT_CHARS: usize = 80;
+/// Discord shows at most this much of the bot's status here; longer gets the template.
+pub const MAX_PRESENCE_CHARS: usize = 100;
 /// Most suggestions Discord takes in one autocomplete answer.
 pub const MAX_SUGGESTIONS: usize = 25;
 /// Suggestions offered before anything is typed.
@@ -47,358 +49,16 @@ pub const SITE_MAX: usize = 10;
 /// "Tables" on the website: a guild is shown as "Masa N", never by name or id.
 pub const TABLES: u64 = 40;
 
-const BLOCKLIST: &str = include_str!("blocklist.txt");
-
-fn blocked_words() -> impl Iterator<Item = &'static str> {
-    BLOCKLIST
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-}
-
-/// Why a free text was refused.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Reject {
-    Length,
-    Hidden,
-    Mention,
-    Link,
-    Digits,
-    Caps,
-    Spam,
-    Word,
-}
-
-impl Reject {
-    pub fn key(self) -> Key {
-        match self {
-            Reject::Length => Key::RejectLength,
-            Reject::Hidden => Key::RejectHidden,
-            Reject::Mention => Key::RejectMention,
-            Reject::Link => Key::RejectLink,
-            Reject::Digits => Key::RejectDigits,
-            Reject::Caps => Key::RejectCaps,
-            Reject::Spam => Key::RejectSpam,
-            Reject::Word => Key::RejectWord,
-        }
-    }
-}
-
-/// Lower-cases and folds diacritics and look-alike characters (Cyrillic, Greek,
-/// full-width) to plain ASCII letters, so checks cannot be dodged with homoglyphs.
-fn fold_char(c: char) -> char {
-    let c = match c {
-        '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
-        _ => c,
-    };
-    let c = c.to_lowercase().next().unwrap_or(c);
-    match c {
-        'ă' | 'â' | 'á' | 'à' | 'ä' | 'ã' | 'å' | 'а' | 'α' => 'a',
-        'î' | 'í' | 'ì' | 'ï' | 'і' | 'ι' | 'ı' => 'i',
-        'ș' | 'ş' | 'ѕ' | 'ś' | 'š' => 's',
-        'ț' | 'ţ' | 'т' | 'τ' => 't',
-        'é' | 'è' | 'ë' | 'ê' | 'е' | 'ε' | 'ё' => 'e',
-        'ó' | 'ò' | 'ö' | 'ô' | 'õ' | 'о' | 'ο' | 'ø' => 'o',
-        'ú' | 'ù' | 'ü' | 'û' | 'υ' => 'u',
-        'ç' | 'с' | 'ć' | 'č' => 'c',
-        'ñ' | 'ń' => 'n',
-        'р' | 'ρ' => 'p',
-        'х' | 'χ' => 'x',
-        'у' | 'ý' | 'ÿ' => 'y',
-        'ј' => 'j',
-        'к' | 'κ' => 'k',
-        'м' => 'm',
-        'н' => 'h',
-        'в' | 'β' => 'b',
-        'ԁ' | 'đ' => 'd',
-        'ɡ' | 'ğ' => 'g',
-        'ν' => 'v',
-        'ѡ' | 'ω' => 'w',
-        'ž' | 'ż' | 'ź' => 'z',
-        'ł' => 'l',
-        _ => c,
-    }
-}
-
-fn fold(text: &str) -> String {
-    text.chars().map(fold_char).collect()
-}
-
-/// Digits often written in place of letters.
-fn unleet(c: char) -> char {
-    match c {
-        '0' => 'o',
-        '1' | '!' => 'i',
-        '3' => 'e',
-        '4' => 'a',
-        '5' | '$' => 's',
-        '7' => 't',
-        _ => c,
-    }
-}
-
-fn collapse_repeats(word: &str) -> String {
-    let mut out = String::with_capacity(word.len());
-    for c in word.chars() {
-        if !out.ends_with(c) {
-            out.push(c);
-        }
-    }
-    out
-}
-
-fn is_hidden(c: char) -> bool {
-    c.is_control()
-        || matches!(c,
-            '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}'
-            | '\u{180B}'..='\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202F}'
-            | '\u{205F}'..='\u{2064}' | '\u{2066}'..='\u{206F}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}'
-            | '\u{FEFF}' | '\u{FFA0}' | '\u{E0000}'..='\u{E0FFF}')
-}
-
-/// Top-level domains checked right after a dot ("site.ro").
-const TLDS: &[&str] = &[
-    "com", "ro", "gg", "net", "org", "io", "me", "tv", "ly", "co", "xyz", "info", "link", "app",
-    "dev", "eu", "ru", "uk", "de", "fr", "md", "cc", "to", "gl", "st", "be", "fm", "online",
-    "site", "store", "shop", "club", "top", "live", "biz", "us", "it", "es", "hu", "bg",
-];
-/// The ones still treated as a link when spaces surround the dot ("site . ro").
-const STRONG_TLDS: &[&str] = &["com", "ro", "gg", "net", "org", "io", "tv", "xyz"];
-/// Link and self-promotion markers, matched with everything but letters and digits removed.
-const LINK_WORDS: &[&str] = &[
-    "http",
-    "www",
-    "discordgg",
-    "discordcom",
-    "discordapp",
-    "dotcom",
-    "dotro",
-    "dotgg",
-    "punctcom",
-    "punctro",
-    "punctgg",
-    "telegram",
-    "whatsapp",
-    "instagram",
-    "tiktok",
-    "onlyfans",
-    "youtube",
-    "twitch",
-    "facebook",
-    "snapchat",
-];
-
-/// `folded` must already be folded with [`fold`].
-fn has_link(folded: &str) -> bool {
-    if folded.contains(['/', '\\']) {
-        return true;
-    }
-    let squashed: String = folded.chars().filter(|c| c.is_alphanumeric()).collect();
-    if LINK_WORDS.iter().any(|w| squashed.contains(w)) {
-        return true;
-    }
-    let chars: Vec<char> = folded.chars().collect();
-    let letters_from = |start: usize| -> String {
-        chars[start..]
-            .iter()
-            .take_while(|c| c.is_alphabetic())
-            .collect()
-    };
-    for (i, c) in chars.iter().enumerate() {
-        if *c != '.' {
-            continue;
-        }
-        // "name.tld": a dot glued between a word and a known ending.
-        if i > 0 && chars[i - 1].is_alphanumeric() && TLDS.contains(&letters_from(i + 1).as_str()) {
-            return true;
-        }
-        // "name . tld" and "n a m e . t l d": spaces do not help.
-        let before = chars[..i].iter().rev().find(|c| !c.is_whitespace());
-        let mut after = String::new();
-        for c in chars[i + 1..].iter().filter(|c| !c.is_whitespace()) {
-            if !c.is_alphabetic() {
-                break;
-            }
-            after.push(*c);
-            if after.len() > 4 {
-                break;
-            }
-        }
-        let spaced_out = chars[i + 1..]
-            .iter()
-            .collect::<String>()
-            .split_whitespace()
-            .take(2)
-            .all(|t| t.chars().count() == 1);
-        let glued_next: String = chars[i + 1..]
-            .iter()
-            .skip_while(|c| c.is_whitespace())
-            .take_while(|c| c.is_alphabetic())
-            .collect();
-        if before.is_some_and(|c| c.is_alphanumeric())
-            && (STRONG_TLDS.contains(&glued_next.as_str())
-                || (spaced_out && STRONG_TLDS.iter().any(|t| after.starts_with(t))))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-/// `folded` must already be folded with [`fold`].
-fn has_blocked_word(folded: &str) -> bool {
-    let plain: String = folded.chars().map(unleet).collect();
-    let tokens: Vec<String> = plain
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| !t.is_empty())
-        .map(str::to_owned)
-        .collect();
-    let collapsed: Vec<String> = tokens.iter().map(|t| collapse_repeats(t)).collect();
-    let squashed: String = tokens.concat();
-    // "f u c k": runs of single letters, read as one word.
-    let mut spelled: Vec<String> = vec![String::new()];
-    for token in &tokens {
-        if token.chars().count() == 1 {
-            if let Some(run) = spelled.last_mut() {
-                run.push_str(token);
-            }
-        } else {
-            spelled.push(String::new());
-        }
-    }
-    blocked_words().any(|word| {
-        if word.chars().count() <= 4 {
-            let short = collapse_repeats(word);
-            tokens.iter().any(|t| t == word)
-                || collapsed.contains(&short)
-                || spelled.iter().any(|s| s.contains(word))
-        } else {
-            tokens.iter().any(|t| t.contains(word))
-                || collapsed
-                    .iter()
-                    .any(|t| t.contains(&collapse_repeats(word)))
-                || squashed.contains(word)
-        }
-    })
-}
-
-fn has_long_number(folded: &str) -> bool {
-    let mut digits = 0;
-    for c in folded.chars() {
-        if c.is_numeric() {
-            digits += 1;
-            if digits >= 5 {
-                return true;
-            }
-        } else if !matches!(c, ' ' | '-' | '.' | '(' | ')' | '+') {
-            digits = 0;
-        }
-    }
-    false
-}
-
-fn is_shouting(text: &str) -> bool {
-    let letters = text.chars().filter(|c| c.is_alphabetic()).count();
-    let upper = text.chars().filter(|c| c.is_uppercase()).count();
-    letters >= 8 && upper * 10 > letters * 7
-}
-
-fn is_spam(folded: &str) -> bool {
-    let run_of_four = |s: &str| {
-        let chars: Vec<char> = s.chars().collect();
-        chars.windows(4).any(|w| w.iter().all(|c| *c == w[0]))
-    };
-    let compact: String = folded.chars().filter(|c| !c.is_whitespace()).collect();
-    let words: Vec<&str> = folded.split_whitespace().collect();
-    run_of_four(&words.join(" "))
-        || run_of_four(&compact)
-        || words
-            .windows(3)
-            .any(|w| w[0] == w[1] && w[1] == w[2] && w[0].chars().count() > 1)
-}
-
-/// Letters of the Latin script (incl. Romanian diacritics).
-fn is_latin_letter(c: char) -> bool {
-    c.is_alphabetic() && (c as u32) < 0x250
-}
-
-const MARKDOWN: &[char] = &['\\', '*', '_', '~', '`', '|', '>', '[', ']', '(', ')'];
-
-fn escape_markdown(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 8);
-    for c in text.chars() {
-        if MARKDOWN.contains(&c) {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out
-}
-
-/// A user-written text which passed the filter, markdown-escaped. Shown only in the
-/// author's own guild.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FreeText(String);
-
-impl FreeText {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-/// Checks a free dedication text. Strict on purpose: when in doubt, refuse with a reason.
-pub fn filter_text(raw: &str) -> Result<FreeText, Reject> {
-    let text = raw.trim();
-    if text.is_empty() || text.chars().count() > MAX_TEXT_CHARS {
-        return Err(Reject::Length);
-    }
-    if text.chars().any(is_hidden) {
-        return Err(Reject::Hidden);
-    }
-    if text.contains(['@', '#', '\u{FF20}', '\u{FF03}', '\u{FE6B}', '\u{FE5F}']) {
-        return Err(Reject::Mention);
-    }
-    let folded = fold(text);
-    if has_link(&folded) {
-        return Err(Reject::Link);
-    }
-    if has_long_number(&folded) {
-        return Err(Reject::Digits);
-    }
-    if has_blocked_word(&folded) {
-        return Err(Reject::Word);
-    }
-    if is_shouting(text) {
-        return Err(Reject::Caps);
-    }
-    if is_spam(&folded) {
-        return Err(Reject::Spam);
-    }
-    // Whatever is left must be plain writing: Latin letters, digits and common punctuation.
-    let plain = |c: char| {
-        is_latin_letter(c)
-            || c.is_ascii_digit()
-            || c == ' '
-            || ".,!?'\"-:;„”’".contains(c)
-            || MARKDOWN.contains(&c)
-    };
-    if !text.chars().all(plain) {
-        return Err(Reject::Hidden);
-    }
-    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    Ok(FreeText(escape_markdown(&collapsed)))
-}
-
 /// Text reduced for comparing messages: folded (case, diacritics, look-alikes), anything
 /// but letters and digits read as a space, spaces collapsed, and letters held longer
 /// ("văruleee", "varuleeeee") counted once.
 fn normalize(text: &str) -> String {
-    fold(text)
+    moderation::fold(text)
         .chars()
         .map(|c| if c.is_alphanumeric() { c } else { ' ' })
         .collect::<String>()
         .split_whitespace()
-        .map(collapse_repeats)
+        .map(moderation::collapse_repeats)
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -449,18 +109,19 @@ pub fn suggest(typed: &str, rnd: u64) -> Vec<&'static str> {
 /// A dedication's message, as submitted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
-    /// One of the house lines: may be shown outside the guild.
+    /// One of the house lines.
     Preset(&'static Preset),
-    /// The user's own words, filtered: never leaves the guild.
-    Own(FreeText),
+    /// The user's own words, approved by the filter.
+    Own(Approved),
 }
 
 impl Message {
-    /// A preset when the text is one (normalized), else own text through [`filter_text`].
-    pub fn classify(raw: &str) -> Result<Self, Reject> {
+    /// A preset when the text is one (normalized), else own text through
+    /// [`moderation::approve`].
+    pub fn classify(raw: &str) -> Result<Self, Refused> {
         match matching_preset(raw) {
             Some(p) => Ok(Self::Preset(p)),
-            None => filter_text(raw).map(Self::Own),
+            None => moderation::approve(raw).map(Self::Own),
         }
     }
 
@@ -472,7 +133,7 @@ impl Message {
     fn public(&self) -> PublicLine {
         match self {
             Self::Preset(p) => PublicLine::Preset(p),
-            Self::Own(_) => PublicLine::Personal,
+            Self::Own(text) => PublicLine::Text(text.clone()),
         }
     }
 }
@@ -482,16 +143,17 @@ impl Message {
 pub fn guild_name(display: &str) -> Option<String> {
     let cleaned: String = display
         .chars()
-        .filter(|c| !is_hidden(*c) && !matches!(c, '@' | '#' | '<' | '>'))
+        .filter(|c| !moderation::is_hidden(*c) && !matches!(c, '@' | '#' | '<' | '>'))
         .collect();
     let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     let cut: String = collapsed.chars().take(MAX_GUILD_NAME_CHARS).collect();
     let cut = cut.trim();
-    (!cut.is_empty()).then(|| escape_markdown(cut))
+    (!cut.is_empty()).then(|| moderation::escape_markdown(cut))
 }
 
 /// A name fit for the global presence and the website: letters, spaces and hyphens only,
-/// at most 20 characters, clean of links and blocked words. Anything else is "un fan".
+/// at most 20 characters, clean of links, obscene words and slurs. Anything else is
+/// "un fan".
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SafeName(Option<String>);
 
@@ -499,18 +161,21 @@ impl SafeName {
     pub fn from_display(display: &str) -> Self {
         let kept: String = display
             .chars()
-            .filter(|c| is_latin_letter(*c) || *c == ' ' || *c == '-')
+            .filter(|c| moderation::is_latin_letter(*c) || *c == ' ' || *c == '-')
             .collect();
         let collapsed = kept.split_whitespace().collect::<Vec<_>>().join(" ");
         let cut: String = collapsed.chars().take(MAX_PUBLIC_NAME_CHARS).collect();
         let name = cut.trim_matches(|c: char| c == ' ' || c == '-').to_owned();
-        let folded = fold(&name);
+        let folded = moderation::fold(&name);
         let letters = name.chars().filter(|c| c.is_alphabetic()).count();
+        // The whole display name is checked too: digits and symbols dropped above may
+        // have spelled a word ("p1zd@").
         if letters < 2
-            || has_link(&folded)
-            || has_blocked_word(&folded)
-            || is_spam(&folded)
-            || is_shouting(&name) && letters > 12
+            || moderation::has_link(&folded)
+            || moderation::bad_word(&name).is_some()
+            || moderation::bad_word(display).is_some()
+            || moderation::is_spam(&folded)
+            || moderation::is_shouting(&name) && letters > 12
         {
             Self(None)
         } else {
@@ -524,26 +189,30 @@ impl SafeName {
     }
 }
 
-/// What the public form says about the message. Carries no user text: a personal message
-/// is reduced to the fact that there was one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What the public form says about the message.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PublicLine {
     Preset(&'static Preset),
+    /// Own text: only an [`Approved`] one can be put here.
+    Text(Approved),
+    /// Own text kept in its server (`DEDICATIONS_PUBLIC_TEXT=0`): only the fact that
+    /// there was one.
     Personal,
 }
 
 impl PublicLine {
-    /// The website's line: the preset, or a neutral house line.
-    pub fn site_text(self) -> &'static str {
+    /// The message as shown publicly.
+    pub fn text(&self) -> &str {
         match self {
             Self::Preset(p) => p.text(),
+            Self::Text(t) => t.plain(),
             Self::Personal => i18n::plain(Key::SitePersonal),
         }
     }
 }
 
 /// The only form of a dedication which may leave its guild (presence, website):
-/// sanitized names and a [`PublicLine`]. It cannot carry free text.
+/// sanitized names and a [`PublicLine`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublicDedication {
     from: SafeName,
@@ -560,13 +229,32 @@ impl PublicDedication {
         }
     }
 
-    /// Status text: fixed template and names only, whatever the message was.
+    /// The same dedication with own text reduced to [`PublicLine::Personal`].
+    fn without_text(&self) -> Cow<'_, Self> {
+        match self.line {
+            PublicLine::Text(_) => Cow::Owned(Self {
+                line: PublicLine::Personal,
+                ..self.clone()
+            }),
+            _ => Cow::Borrowed(self),
+        }
+    }
+
+    /// Status text: "Dedicație pentru B de la A: <message>" when it fits in
+    /// [`MAX_PRESENCE_CHARS`], else the template with the names only.
     pub fn presence_text(&self) -> String {
-        i18n::nth(
-            Key::PresenceDedication,
-            0,
-            &[("t", self.to.show()), ("a", self.from.show())],
-        )
+        let names = [("t", self.to.show()), ("a", self.from.show())];
+        if !matches!(self.line, PublicLine::Personal) {
+            let full = i18n::nth(
+                Key::PresenceDedicationText,
+                0,
+                &[names[0], names[1], ("x", self.line.text())],
+            );
+            if full.chars().count() <= MAX_PRESENCE_CHARS {
+                return full;
+            }
+        }
+        i18n::nth(Key::PresenceDedication, 0, &names)
     }
 }
 
@@ -608,7 +296,7 @@ impl Dedication {
             Message::Own(text) => i18n::nth(
                 Key::UserDedicationText,
                 0,
-                &[args[0], args[1], ("x", text.as_str())],
+                &[args[0], args[1], ("x", &text.markdown())],
             ),
         }
     }
@@ -679,7 +367,7 @@ pub struct SiteEntry {
     pub table: u64,
     pub from: String,
     pub to: String,
-    pub line: &'static str,
+    pub line: String,
     /// Unix seconds.
     pub at: u64,
 }
@@ -695,12 +383,15 @@ pub fn table_number(guild: u64) -> u64 {
     hash % TABLES + 1
 }
 
-/// Global switches (`DEDICATIONS`, `DEDICATIONS_IN_PRESENCE`, `DEDICATIONS_ON_SITE`).
+/// Global switches (`DEDICATIONS`, `DEDICATIONS_IN_PRESENCE`, `DEDICATIONS_ON_SITE`,
+/// `DEDICATIONS_PUBLIC_TEXT`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Switches {
     pub enabled: bool,
     pub presence: bool,
     pub site: bool,
+    /// Own (approved) texts may appear in the presence and on the website.
+    pub public_text: bool,
 }
 
 impl Default for Switches {
@@ -709,6 +400,7 @@ impl Default for Switches {
             enabled: true,
             presence: true,
             site: true,
+            public_text: true,
         }
     }
 }
@@ -806,12 +498,17 @@ impl Board {
         if inner.skipped_until.get(&guild).is_some_and(|t| now < *t) {
             return;
         }
+        let dedication = if self.switches.public_text {
+            Cow::Borrowed(dedication)
+        } else {
+            dedication.without_text()
+        };
         if self.switches.presence {
             // One pending dedication per guild: the newest wins.
             inner.pending.retain(|p| p.guild != guild);
             inner.pending.push_back(Pending {
                 guild,
-                dedication: dedication.clone(),
+                dedication: dedication.clone().into_owned(),
                 at: now,
             });
             self.news.notify_one();
@@ -822,7 +519,7 @@ impl Board {
                 table: table_number(guild),
                 from: dedication.from.show().to_owned(),
                 to: dedication.to.show().to_owned(),
-                line: dedication.line.site_text(),
+                line: dedication.line.text().to_owned(),
                 at: unix,
             });
             inner.recent.truncate(SITE_MAX);
@@ -923,112 +620,6 @@ mod tests {
     }
 
     #[test]
-    fn filter_accepts_plain_dedications() {
-        for ok in [
-            "Sa traiesti, nasule!",
-            "Pentru Sorinel, cu drag",
-            "La mulți ani, frate. Să fii sănătos!",
-            "te pup, valoare",
-            "Respect pentru toata gasca, de la noi",
-            "ne vedem la 8, la masa 3",
-            "Best cousin ever, see you Saturday",
-            "E ok, nu-i bai",
-            "Bravo. De la noi toti",
-            "Pentru Ana-Maria: esti cea mai tare",
-        ] {
-            assert!(filter_text(ok).is_ok(), "refused: {ok}");
-        }
-    }
-
-    #[test]
-    fn filter_rejects_links_handles_numbers_and_abuse() {
-        use Reject::*;
-        let cases: &[(&str, Reject)] = &[
-            // Links and domains, plain and disguised.
-            ("intra pe http://site.ro", Link),
-            ("www.manele.ro", Link),
-            ("vino pe discord.gg/abc", Link),
-            ("discord.gg", Link),
-            ("d i s c o r d . g g", Link),
-            ("d i s c o r d g g slash abc", Link),
-            ("site . ro vino", Link),
-            ("manele.ro", Link),
-            ("urmareste canalul t.me", Link),
-            ("cauta-ma pe instagram", Link),
-            ("server tare, discord punct gg, hai", Link),
-            ("dіscord.gg", Link),             // Cyrillic і
-            ("ｗｗｗ．ｓｉｔｅ．ｒｏ", Link), // full-width
-            ("vizitati siteul meu dot com", Link),
-            ("a/b", Link),
-            // Mentions and channels.
-            ("salut @everyone", Mention),
-            ("#general e tare", Mention),
-            ("mail la ion＠mail", Mention),
-            // Phone-like numbers.
-            ("suna la 0722123456", Digits),
-            ("07 22 12 34 56", Digits),
-            ("cod 1-2-3-4-5", Digits),
-            // Hidden and control characters, emoji and other scripts.
-            ("sal\u{200B}ut", Hidden),
-            ("salut\nlume", Hidden),
-            ("\u{202E}tulas", Hidden),
-            ("bravo \u{1F600}", Hidden),
-            ("привет всем", Hidden),
-            // Shouting and spam.
-            ("CUMPARATI ACUM DE LA NOI", Caps),
-            ("heeeeey frate", Spam),
-            ("bravo!!!!", Spam),
-            ("hai hai hai hai", Spam),
-            ("a a a a a a", Spam),
-            // Blocklist, with the usual dodges.
-            ("esti un retard", Word),
-            ("f u c k you", Word),
-            ("fuuck asta", Word),
-            ("sh1t happens", Word),
-            ("mare ρula", Word),
-            // Length.
-            ("", Length),
-            ("   ", Length),
-        ];
-        for (text, why) in cases {
-            assert_eq!(filter_text(text), Err(*why), "{text:?}");
-        }
-        let long = "a b ".repeat(21);
-        assert_eq!(
-            filter_text(&"a b ".repeat(20)).map(|_| ()),
-            Ok(()),
-            "80 is fine"
-        );
-        assert_eq!(filter_text(&long), Err(Length));
-    }
-
-    #[test]
-    fn filter_escapes_markdown() {
-        for part in [
-            "**gras**",
-            "_italic_",
-            "[link](x)",
-            "`cod`",
-            "~taiat~",
-            ">citat",
-            "|x|",
-        ] {
-            assert!(filter_text(part).is_ok(), "{part}: {:?}", filter_text(part));
-        }
-        let all = "**gras** _italic_ [link](x) `cod` ~taiat~ >citat |x|";
-        let text = filter_text(all).unwrap();
-        assert_eq!(
-            text.as_str(),
-            r"\*\*gras\*\* \_italic\_ \[link\]\(x\) \`cod\` \~taiat\~ \>citat \|x\|"
-        );
-        // Whitespace runs collapse.
-        assert_eq!(
-            filter_text("  salut    lume ").unwrap().as_str(),
-            "salut lume"
-        );
-    }
-
-    #[test]
     fn public_names_keep_letters_only_or_fall_back() {
         let name = |s| SafeName::from_display(s).show().to_owned();
         assert_eq!(name("Mario"), "Mario");
@@ -1079,56 +670,100 @@ mod tests {
     }
 
     #[test]
-    fn free_text_never_reaches_the_public_form() {
-        let secret = "text liber secret";
-        let message = Message::classify(secret).unwrap();
+    fn free_text_goes_public_only_approved() {
+        let mine = "ne vedem diseara la masa";
+        let message = Message::classify(mine).unwrap();
         assert!(!message.is_preset());
         let d = Dedication::new("Mario", "Sorinel", message);
-        // The guild sees it...
+        // The guild sees it, markdown-escaped...
         assert_eq!(
             d.live_line(),
-            "Dedicație de la Mario pentru Sorinel: „text liber secret”"
+            "Dedicație de la Mario pentru Sorinel: „ne vedem diseara la masa”"
         );
         assert_eq!(
             Dedication::new("Mario", "Sorinel", preset_msg()).live_line(),
             "Dedicație de la Mario pentru Sorinel: să-ți meargă bine, valoare"
         );
-        // ...the presence and the website cannot: the public form has no field for it.
+        // ...and so do the status and the website: the approved text, plain.
         let PublicDedication { from, to, line } = d.public.clone();
         assert_eq!((from.show(), to.show()), ("Mario", "Sorinel"));
-        assert_eq!(line, PublicLine::Personal);
-        assert_eq!(
-            line.site_text(),
-            "o dedicație cu mesaj personal, citit doar la masa lor"
-        );
+        assert_eq!(line.text(), mine);
+        assert!(matches!(line, PublicLine::Text(_)));
         assert_eq!(
             d.public.presence_text(),
-            "Dedicație pentru Sorinel de la Mario"
+            "Dedicație pentru Sorinel de la Mario: ne vedem diseara la masa"
         );
-
         let board = Board::new(Switches::default());
         board.accept(1, 2, &d.public, Instant::now(), 1_700_000_000);
-        let site = board.site().unwrap();
-        assert!(!format!("{site:?}").contains("secret"));
+        assert_eq!(board.site().unwrap()[0].line, mine);
+        assert_eq!(
+            board
+                .take_for_presence(Instant::now())
+                .unwrap()
+                .presence_text(),
+            "Dedicație pentru Sorinel de la Mario: ne vedem diseara la masa"
+        );
+
+        // Markdown is escaped in the Live message only.
+        let d = Dedication::new("Mario", "Ion", Message::classify("*gata* _acum_").unwrap());
+        assert!(d.live_line().contains(r"„\*gata\* \_acum\_”"));
+        assert_eq!(d.public.line.text(), "*gata* _acum_");
+
+        // Too long for the status: the template, names only.
+        let long = "o dedicatie lunga pentru toata lumea de la masa noastra, cu drag";
+        let d = Dedication::new(
+            "Maximilian Alexandru",
+            "Sorinel Puiu",
+            Message::classify(long).unwrap(),
+        );
+        let status = d.public.presence_text();
+        assert_eq!(
+            status,
+            "Dedicație pentru Sorinel Puiu de la Maximilian Alexandru"
+        );
+        assert!(status.chars().count() <= MAX_PRESENCE_CHARS);
+
+        // DEDICATIONS_PUBLIC_TEXT=0: own text stays in its server.
+        let d = Dedication::new("Mario", "Sorinel", Message::classify(mine).unwrap());
+        let local = Board::new(Switches {
+            public_text: false,
+            ..Switches::default()
+        });
+        local.accept(1, 2, &d.public, Instant::now(), 1_700_000_000);
+        let site = local.site().unwrap();
+        assert!(!format!("{site:?}").contains("diseara"));
         assert_eq!(site[0].line, i18n::plain(Key::SitePersonal));
-        let presence = board
+        let status = local
             .take_for_presence(Instant::now())
             .unwrap()
             .presence_text();
-        assert!(!presence.contains("secret"));
-        assert_eq!(presence, "Dedicație pentru Sorinel de la Mario");
+        assert_eq!(status, "Dedicație pentru Sorinel de la Mario");
+        // Presets stay public then.
+        let p = Dedication::new("Mario", "Sorinel", preset_msg());
+        local.accept(1, 3, &p.public, Instant::now(), 1_700_000_001);
+        assert_eq!(local.site().unwrap()[0].line, preset().text());
 
-        // A preset keeps its line in public.
+        // A refused text never becomes a dedication at all.
+        assert_eq!(
+            Message::classify("esti o pizda").map_err(|r| r.why),
+            Err(moderation::Reject::Word)
+        );
+
+        // A preset keeps its line in public, in the status too.
         let d = Dedication::new("Mario", "Sorinel", preset_msg());
         assert_eq!(d.public.line, PublicLine::Preset(preset()));
-        assert_eq!(d.public.line.site_text(), preset().text());
-
-        // Hostile names never get out either.
-        let d = Dedication::new("vino pe discord.gg/x", "0722123456", preset_msg());
         assert_eq!(
             d.public.presence_text(),
-            "Dedicație pentru un fan de la un fan"
+            "Dedicație pentru Sorinel de la Mario: să-ți meargă bine, valoare"
         );
+
+        // Hostile names never get out.
+        let d = Dedication::new("vino pe discord.gg/x", "Pizdulici", preset_msg());
+        assert_eq!(
+            d.public.presence_text(),
+            "Dedicație pentru un fan de la un fan: să-ți meargă bine, valoare"
+        );
+        assert_eq!(SafeName::from_display("p1zd@ mare").show(), "un fan");
     }
 
     #[test]
@@ -1163,11 +798,17 @@ mod tests {
         }
         // Own text goes through the filter.
         assert_eq!(
-            Message::classify("intra pe discord.gg/abc"),
-            Err(Reject::Link)
+            Message::classify("intra pe discord.gg/abc").map_err(|r| r.why),
+            Err(moderation::Reject::Link)
         );
-        assert_eq!(Message::classify(&"x y ".repeat(25)), Err(Reject::Length));
-        assert_eq!(Message::classify("  "), Err(Reject::Length));
+        assert_eq!(
+            Message::classify(&"x y ".repeat(25)).map_err(|r| r.why),
+            Err(moderation::Reject::Length)
+        );
+        assert_eq!(
+            Message::classify("  ").map_err(|r| r.why),
+            Err(moderation::Reject::Length)
+        );
     }
 
     #[test]
@@ -1195,7 +836,7 @@ mod tests {
             "Hochland",
             Message::classify("sa o ai in ciorba varuleee").unwrap(),
         );
-        assert_eq!(d.public.line.site_text(), "să o ai în ciorbă, văruleee");
+        assert_eq!(d.public.line.text(), "să o ai în ciorbă, văruleee");
         assert!(suggest("ciorba", 1).contains(&ciorba.text()));
         assert!(suggest("varulee", 1).contains(&ciorba.text()));
     }
@@ -1445,19 +1086,9 @@ mod tests {
     }
 
     #[test]
-    fn blocklist_file_is_well_formed() {
-        let words: Vec<&str> = blocked_words().collect();
-        assert!(words.len() >= 30);
-        for w in &words {
-            assert!(
-                w.chars().all(|c| c.is_ascii_lowercase()),
-                "blocklist entries are lower-case ASCII: {w}"
-            );
-            assert_eq!(fold(w), **w);
-        }
-        // The house copy itself must pass.
+    fn house_copy_passes_the_word_check() {
         for p in i18n::PRESETS {
-            assert!(!has_blocked_word(&fold(p.text())), "{}", p.text());
+            assert_eq!(moderation::bad_word(p.text()), None, "{}", p.text());
         }
     }
 }

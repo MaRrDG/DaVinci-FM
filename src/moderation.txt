@@ -1,0 +1,101 @@
+# Words refused in dedication texts and in names shown publicly (status, website).
+# Edit and rebuild to change. Everything is matched on normalized text: lower case,
+# diacritics and look-alike letters folded (ș→s, ă→a, Cyrillic/Greek/full-width →
+# Latin), leetspeak read as letters (0→o, 1/!/|→i, 3→e, 4/@→a, 5/$→s, 7→t, ph→f),
+# letters held longer counted once (puuuula = pula). Words split with separators
+# (p.u.l.a, p u l a, p-u-l-a, pi zda) are joined back before matching.
+#
+# [block] lines: `stem: endings`
+#   endings: comma-separated; `-` is the bare stem; `*` is any ending (the stem starts
+#   the word); `**` matches the stem anywhere, even across spaces and separators.
+#   Write stems and endings in lower-case ASCII, without diacritics.
+# [allow] lines: innocent words which would otherwise match a stem; `word*` allows
+#   every word starting with `word`.
+
+[block]
+# Romanian: sexual and vulgar
+pul: -,a,e,ii,ei,ica,ita,ici,ele,elor,o,oi,ul,an,ani,ar
+pizd: **
+muie: -,i,ii,le,lor
+muist: -,a,e,i,ii,ilor,ule,o
+fut: *
+cacat: *
+caca: -,t,re,cios,cioasa,cioase,ciosi
+curv: *
+tarf: *
+bulang: *
+coai: e,ele,elor,ele
+cur: -,u,ul,ului,ve
+sug: i,e,eti,emi,ator,atoare,aci,acilor
+labagi: *
+sloboz: it,ita,ituri
+tate: -,le,lor
+# Romanian: slurs and insults
+homalau: *
+poponar: *
+bozgor: *
+jidan: *
+cioroi: *
+cioar: a,e,elor
+tigan: -,e,i,ii,ilor,ului,ule,ca,ci,co,ie
+tiganc: a,e,ii,o
+handicapat: *
+retard: *
+# English
+fuck: **
+fuk: -,s,ing,er,ers,ed
+fck: -,s,ing,er,ed
+shit: **
+cunt: *
+nigg: *
+nigaz: -
+faggot: *
+fag: s,got,gots,gy
+dick: -,s,head,heads
+cock: -,s,sucker,suckers
+pussy: -
+pussies: -
+asshole: *
+whore: *
+slut: *
+bitch: *
+bastard: *
+kike: -,s
+chink: -,s
+tranny: -
+trannies: -
+rape: -,d,s,ist,ists
+rapist: *
+wank: *
+twat: *
+porn: *
+sex: -,ul,ului
+penis: *
+vagin: *
+masturb: *
+orgasm: *
+nazi: -,st,sti,stii
+hitler: *
+onlyfans: **
+
+[allow]
+pulover*
+pulber*
+pulmon*
+puls*
+futur*
+futil*
+futbol*
+futsal*
+futon*
+curvatur*
+shiitake*
+niger
+fagot
+nigeria*
+scaun*
+cacao*
+cocktail*
+dickens
+sugar*
+sugest*

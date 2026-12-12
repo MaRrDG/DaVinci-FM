@@ -38,7 +38,8 @@ keys! {
     CmdRadio, CmdStop, CmdNow, CmdHelp, CmdVolume, OptLevel,
     CmdDedication, OptFor, OptMessage, CmdDedications, OptState, StateOn, StateOff,
     // User dedications.
-    UserDedication, UserDedicationText, PresenceDedication, SitePersonal, Fan,
+    UserDedication, UserDedicationText, PresenceDedication, PresenceDedicationText,
+    SitePersonal, Fan,
     DedicationAccepted, DedicationQueued, DedicationsOffHere, DedicationsOffGlobal,
     DedicationNotPlaying, DedicationNotInChannel, DedicationTargetBot, DedicationTargetMissing,
     DedicationUserLimit, DedicationGuildLimit, DedicationQueueFull,
@@ -257,10 +258,11 @@ impl Key {
 
             UserDedication => &["Dedicație de la {a} pentru {t}: {m}"],
             UserDedicationText => &["Dedicație de la {a} pentru {t}: „{x}”"],
-            // Global presence: fixed template, sanitized names, never the message.
+            // Global presence: sanitized names, and the message when it fits.
             PresenceDedication => &["Dedicație pentru {t} de la {a}"],
-            // Website line for a dedication with a personal message: the message itself
-            // stays in its server.
+            PresenceDedicationText => &["Dedicație pentru {t} de la {a}: {x}"],
+            // Website line for a personal message kept in its server
+            // (`DEDICATIONS_PUBLIC_TEXT=0`).
             SitePersonal => &["o dedicație cu mesaj personal, citit doar la masa lor"],
             Fan => &["un fan"],
 
@@ -298,7 +300,7 @@ impl Key {
                 "Sunt deja cinci dedicații la rând. Încearcă din nou după ce se mai citesc din ele.",
             ],
             RejectLink => &[
-                "Mesajul nu poate avea linkuri, adrese de site sau nume de rețele. Scoate-le și trimite din nou. Reclama se plătește separat, la patron.",
+                "Mesajul nu a fost primit: are linkuri, adrese de site sau nume de rețele. Scoate-le și trimite din nou. Reclama se plătește separat, la patron.",
             ],
             RejectMention => &[
                 "Mesajul nu poate avea @ sau #. Scrie doar cuvinte, persoana o alegi la `pentru`.",
@@ -316,7 +318,7 @@ impl Key {
                 "Prea multe litere sau cuvinte repetate. Scrie mesajul normal și trimite din nou. Ecoul îl face boxa, nu tu.",
             ],
             RejectWord => &[
-                "Mesajul are cuvinte care nu se spun la microfon. Schimbă-le sau alege un mesaj din listă. Aici e local de familie.",
+                "Mesajul nu a fost primit: are cuvinte care nu se spun la microfon. Scrie-l mai frumos sau alege un mesaj din listă. Aici e local de familie, nu parcare de la mall.",
             ],
             RejectLength => &[
                 "Mesajul trebuie să aibă între 1 și 80 de caractere. Scurtează-l sau alege unul din listă. Dedicația bună e scurtă și la obiect.",

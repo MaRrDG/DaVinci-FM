@@ -8,6 +8,7 @@ mod handler;
 mod hub;
 mod i18n;
 mod jitter;
+mod moderation;
 mod nowplaying;
 mod player;
 mod presence;
