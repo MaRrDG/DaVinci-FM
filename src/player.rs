@@ -24,7 +24,7 @@ use tracing::{debug, info, warn};
 use crate::config::Config;
 use crate::dedication::{self, Board, Dedication, Limited};
 use crate::hub::{self, Hub, HubEvent};
-use crate::i18n::{self, Key, Lang};
+use crate::i18n::{self, Key};
 use crate::nowplaying::NowCache;
 use crate::state::{Playing, Store};
 use crate::station::{self, MAX_FAILURES};
@@ -61,8 +61,6 @@ pub struct Session {
     can_post: bool,
     message_id: Option<MessageId>,
     pub song: Option<String>,
-    /// Language of everything posted in the guild (its preferred locale).
-    lang: Lang,
     track: Option<TrackHandle>,
     failures: u32,
     attempt: u64,
@@ -118,7 +116,7 @@ pub enum DedicateOutcome {
     Limited(Limited),
 }
 
-/// What `/now` shows.
+/// What `/acum` shows.
 pub struct NowInfo {
     pub song: Option<String>,
     pub volume: u16,
@@ -268,10 +266,10 @@ impl Player {
     }
 
     /// A variant of `key` for `guild_id`, never the one used there last time.
-    pub fn line(&self, guild_id: GuildId, lang: Lang, key: Key, args: &[(&str, &str)]) -> String {
+    pub fn line(&self, guild_id: GuildId, key: Key, args: &[(&str, &str)]) -> String {
         let mut last = lock_std(&self.last_lines);
         let prev = last.get(&(guild_id, key)).copied();
-        let (idx, text) = i18n::say_other(lang, key, prev, args);
+        let (idx, text) = i18n::say_other(key, prev, args);
         last.insert((guild_id, key), idx);
         text
     }
@@ -326,7 +324,7 @@ impl Player {
         );
     }
 
-    /// For /now: `None` when nothing is playing here.
+    /// For /acum: `None` when nothing is playing here.
     pub async fn now(&self, guild_id: GuildId) -> Option<NowInfo> {
         let slot = self.slot(guild_id);
         let slot = slot.lock().await;
@@ -413,7 +411,6 @@ impl Player {
                 },
             );
         }
-        let lang = guild_lang(&ctx.cache, guild_id);
         let mut session = Session {
             id,
             ctx: ctx.clone(),
@@ -422,11 +419,10 @@ impl Player {
             can_post,
             message_id: None,
             song: None,
-            lang,
             track: None,
             failures: 0,
             attempt: 0,
-            joke: i18n::pick_other(Key::JokeDedication.pool(lang).len(), None, i18n::random()),
+            joke: i18n::pick_other(Key::JokeDedication.pool().len(), None, i18n::random()),
             joke_since: Instant::now(),
             dedications: dedication::Queue::default(),
             poller: None,
@@ -536,7 +532,7 @@ impl Player {
         if !session.can_post {
             return;
         }
-        let text = self.line(guild_id, session.lang, key, &[]);
+        let text = self.line(guild_id, key, &[]);
         if let Err(e) = session
             .text_channel
             .send_message(http, CreateMessage::new().content(text))
@@ -805,7 +801,7 @@ impl Player {
         }
     }
 
-    /// `/volume`: applies to the playing track at once and is remembered for the guild.
+    /// `/volum`: applies to the playing track at once and is remembered for the guild.
     pub async fn set_volume(
         &self,
         guild_id: GuildId,
@@ -833,7 +829,7 @@ impl Player {
         outcome
     }
 
-    /// `/dedication`: checks where the caller is and the rate limits, then shows or queues.
+    /// `/dedicatie`: checks where the caller is and the rate limits, then shows or queues.
     pub async fn dedicate(
         &self,
         guild_id: GuildId,
@@ -873,7 +869,7 @@ impl Player {
         }
     }
 
-    /// `/dedications on|off`. Turning them off removes whatever is up or queued.
+    /// `/dedicatii pornite|oprite`. Turning them off removes whatever is up or queued.
     pub async fn set_dedications(&self, guild_id: GuildId, on: bool) {
         self.store.set_dedications(guild_id.get(), on);
         info!(%guild_id, on, "dedications switched");
@@ -954,14 +950,14 @@ impl Player {
 
     /// Post the Live message, or edit it if it already exists.
     async fn show_message(&self, http: &Http, guild_id: GuildId, session: &mut Session) {
-        let embed = live_embed(session.lang, session.song.as_deref(), &live_line(session));
+        let embed = live_embed(session.song.as_deref(), &live_line(session));
         self.upsert_message(http, guild_id, session, embed).await;
     }
 
     async fn show_unavailable(&self, http: &Http, guild_id: GuildId, session: &mut Session) {
         let embed = CreateEmbed::new()
-            .title(i18n::plain(session.lang, Key::LiveTitle))
-            .description(self.line(guild_id, session.lang, Key::Unavailable, &[]))
+            .title(i18n::plain(Key::LiveTitle))
+            .description(self.line(guild_id, Key::Unavailable, &[]))
             .colour(Colour::new(0xE74C3C));
         self.upsert_message(http, guild_id, session, embed).await;
     }
@@ -1027,40 +1023,40 @@ impl crate::web::Live for Player {
 /// The rotating line of a session's Live message: a user's dedication, else a house joke.
 fn live_line(session: &Session) -> String {
     match session.dedications.current() {
-        Some(d) => d.live_line(session.lang),
-        None => i18n::nth(session.lang, Key::JokeDedication, session.joke, &[]),
+        Some(d) => d.live_line(),
+        None => i18n::nth(Key::JokeDedication, session.joke, &[]),
     }
 }
 
 /// The Live message: the song when the station publishes one, and the dedication line.
-pub fn live_embed(lang: Lang, song: Option<&str>, line: &str) -> CreateEmbed {
+pub fn live_embed(song: Option<&str>, line: &str) -> CreateEmbed {
     let description = match song {
-        Some(s) => format!("{}\n{line}", i18n::nth(lang, Key::NowSong, 0, &[("s", s)])),
+        Some(s) => format!("{}\n{line}", i18n::nth(Key::NowSong, 0, &[("s", s)])),
         None => line.to_owned(),
     };
     CreateEmbed::new()
-        .title(i18n::plain(lang, Key::LiveTitle))
+        .title(i18n::plain(Key::LiveTitle))
         .description(description)
         .colour(Colour::new(0xF39C12))
-        .footer(CreateEmbedFooter::new(i18n::plain(lang, Key::Footer)))
+        .footer(CreateEmbedFooter::new(i18n::plain(Key::Footer)))
 }
 
-/// The `/now` answer.
-pub fn now_embed(lang: Lang, info: &NowInfo) -> CreateEmbed {
+/// The `/acum` answer.
+pub fn now_embed(info: &NowInfo) -> CreateEmbed {
     let description = match info.song.as_deref() {
-        Some(s) => i18n::nth(lang, Key::NowSong, 0, &[("s", s)]),
-        None => i18n::say(lang, Key::NowLine, &[]),
+        Some(s) => i18n::nth(Key::NowSong, 0, &[("s", s)]),
+        None => i18n::say(Key::NowLine, &[]),
     };
     CreateEmbed::new()
-        .title(i18n::plain(lang, Key::LiveTitle))
+        .title(i18n::plain(Key::LiveTitle))
         .description(description)
         .field(
-            i18n::plain(lang, Key::VolumeLabel),
+            i18n::plain(Key::VolumeLabel),
             format!("{}%", info.volume),
             true,
         )
         .colour(Colour::new(0xF39C12))
-        .footer(CreateEmbedFooter::new(i18n::plain(lang, Key::Footer)))
+        .footer(CreateEmbedFooter::new(i18n::plain(Key::Footer)))
 }
 
 /// 403/404 on a message means it was deleted or we lost access: stop touching it.
@@ -1078,23 +1074,6 @@ async fn delete_message(http: &Http, guild_id: GuildId, channel: ChannelId, id: 
         if !is_gone(&e) {
             warn!(%guild_id, error = %e, "delete Live message failed");
         }
-    }
-}
-
-/// The guild's language for shared messages. Almost every server keeps Discord's default
-/// locale (`en-US`) whatever its members speak, and this bot's audience is Romanian, so the
-/// default counts as Romanian; only a server that picked another locale gets English.
-fn guild_lang(cache: &Cache, guild_id: GuildId) -> Lang {
-    cache
-        .guild(guild_id)
-        .map_or(Lang::Ro, |g| guild_lang_for(&g.preferred_locale))
-}
-
-fn guild_lang_for(preferred_locale: &str) -> Lang {
-    if preferred_locale == "en-US" {
-        Lang::Ro
-    } else {
-        Lang::from_locale(preferred_locale)
     }
 }
 
@@ -1177,7 +1156,7 @@ async fn poll_loop(player: Arc<Player>, ctx: Context, guild_id: GuildId, session
         } else if session.dedications.current().is_none()
             && now.saturating_duration_since(session.joke_since) >= JOKE_EVERY
         {
-            let jokes = Key::JokeDedication.pool(session.lang).len();
+            let jokes = Key::JokeDedication.pool().len();
             session.joke = i18n::pick_other(jokes, Some(session.joke), i18n::random());
             session.joke_since = now;
             changed = true;
@@ -1271,15 +1250,12 @@ mod tests {
     #[test]
     fn live_embed_shows_the_line_and_the_song_when_known() {
         let line = "Dedicație pentru toți cei de pe canal, să vă țină norocul.";
-        let e = serde_json::to_value(live_embed(Lang::Ro, None, line)).unwrap();
+        let e = serde_json::to_value(live_embed(None, line)).unwrap();
         assert_eq!(e["title"], "DaVinci FM · Live");
         assert_eq!(e["description"], line);
-        assert_eq!(e["footer"]["text"], "/now · /stop · /volum");
+        assert_eq!(e["footer"]["text"], "/acum · /stop · /volum");
 
-        let e = serde_json::to_value(live_embed(Lang::En, Some("X - Y"), "line")).unwrap();
-        assert_eq!(e["description"], "Now: X - Y\nline");
-        assert_eq!(e["footer"]["text"], "/now · /stop · /volume");
-        let e = serde_json::to_value(live_embed(Lang::Ro, Some("X - Y"), "l")).unwrap();
+        let e = serde_json::to_value(live_embed(Some("X - Y"), "l")).unwrap();
         assert_eq!(e["description"], "Acum: X - Y\nl");
     }
 
@@ -1289,18 +1265,18 @@ mod tests {
             song: None,
             volume: 135,
         };
-        let e = serde_json::to_value(now_embed(Lang::Ro, &info)).unwrap();
+        let e = serde_json::to_value(now_embed(&info)).unwrap();
         assert_eq!(e["fields"][0]["name"], "Volum");
         assert_eq!(e["fields"][0]["value"], "135%");
         let shown = e["description"].as_str().unwrap();
-        assert!(Key::NowLine.pool(Lang::Ro).contains(&shown));
+        assert!(Key::NowLine.pool().contains(&shown));
 
         let info = NowInfo {
             song: Some("A - B".into()),
             volume: 100,
         };
-        let e = serde_json::to_value(now_embed(Lang::En, &info)).unwrap();
-        assert_eq!(e["description"], "Now: A - B");
-        assert_eq!(e["fields"][0]["name"], "Volume");
+        let e = serde_json::to_value(now_embed(&info)).unwrap();
+        assert_eq!(e["description"], "Acum: A - B");
+        assert_eq!(e["footer"]["text"], "/acum · /stop · /volum");
     }
 }

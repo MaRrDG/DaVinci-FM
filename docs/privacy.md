@@ -7,8 +7,8 @@ DaVinci FM ("the bot") is designed to collect as little as possible.
 ## 1. Data the bot processes
 To work, the bot processes, **in memory only**:
 - **Voice state**: whether members are present in the bot's voice channel (to leave automatically when it is empty, and to count listeners), and whether the bot itself was muted by a moderator. The bot does not know who is speaking and never receives voice audio from users.
-- **Command interactions**: the slash command used, its options and the language of your Discord client (to answer in Romanian or English).
-- **Dedications** (`/dedication`): the display names of the sender and of the person it is for, the chosen preset line and the optional short text. See section 3.
+- **Command interactions**: the slash command used and its options, including what you type in `/dedicatie mesaj:` while the bot suggests house lines (autocomplete; not stored). The bot always answers in Romanian.
+- **Dedications** (`/dedicatie`): the display names of the sender and of the person it is for, and the message: one of the house lines or a short text of your own (up to 80 characters). See section 3.
 
 ## 2. Data the bot stores
 The bot keeps one small file on its server, with one entry per Discord server that uses it:
@@ -19,13 +19,13 @@ The bot keeps one small file on its server, with one entry per Discord server th
 The channel IDs are deleted when the session ends (`/stop`, the bot leaving an empty channel, being disconnected, a stream failure). The whole entry is deleted when the bot is removed from the server. No user IDs, names or message texts are written to this file.
 
 ## 3. Dedications
-A dedication is shown in the "Live" message of the server it was sent in, for a few minutes. The optional free text is checked by an automatic filter and never leaves that server.
+A dedication is shown in the "Live" message of the server it was sent in, for a few minutes. A message of your own (anything other than one of the house lines) is checked by an automatic filter and never leaves that server.
 
-Outside that server, only a reduced form can appear: the two display names cut down to letters, spaces and hyphens (or "a fan" when nothing usable is left) and the chosen preset line. This form may be shown:
+Outside that server, only a reduced form can appear: the two display names cut down to letters, spaces and hyphens (or "un fan" when nothing usable is left) and the house line, or, for a message of your own, only a neutral note that it had a personal message (never its text). This form may be shown:
 - in the bot's Discord status, for a few minutes;
 - on the bot's website, in a list of the last 10 dedications. The website shows a **table number** derived from the server, never the server's name or ID.
 
-This list exists in memory only: an entry disappears when 10 newer ones arrive or when the bot restarts. Server admins can turn dedications off with `/dedications`, which also removes that server's entries from the status queue and the website. To prevent abuse, the bot remembers in memory for a few minutes which user ID sent a dedication (rate limit).
+This list exists in memory only: an entry disappears when 10 newer ones arrive or when the bot restarts. Server admins can turn dedications off with `/dedicatii`, which also removes that server's entries from the status queue and the website. To prevent abuse, the bot remembers in memory for a few minutes which user ID sent a dedication (rate limit).
 
 ## 4. Data the bot does NOT collect
 - It does not read message content (no Message Content intent).

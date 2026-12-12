@@ -59,7 +59,7 @@ pub fn cooldown_remaining(
 pub const MIN_VOLUME: u16 = 1;
 pub const MAX_VOLUME: u16 = 150;
 
-/// A `/volume` level in percent, if it is within bounds.
+/// A `/volum` level in percent, if it is within bounds.
 pub fn parse_volume(level: i64) -> Option<u16> {
     u16::try_from(level)
         .ok()

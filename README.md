@@ -4,7 +4,7 @@ Discord bot that streams live manele, non-stop (audio only), into a voice channe
 
 - Rust: serenity 0.12 + songbird 0.6 (Discord DAVE end-to-end encrypted voice). One shared connection to a SHOUTcast MP3 stream (128 kbps), decoded with symphonia and encoded to Opus once for all servers (see [Scaling notes](#scaling-notes)). No ffmpeg, no yt-dlp.
 - Leaves on its own when the voice channel is empty. It keeps a single "Live" message per server, updates it and deletes it when leaving.
-- English by default, Romanian for users and servers set to Romanian. Remembers playing servers and their volume across restarts.
+- Romanian only: command names, replies, the Live message, the status and the leave lines, whatever language the user's Discord client or the server uses. Remembers playing servers and their volume across restarts.
 - Runs in Docker on contabo-vps (`/opt/davinci-fm`). The token lives only in `/opt/davinci-fm/.env` on the VPS.
 
 Application ID: `1581330677645705361`
@@ -33,15 +33,15 @@ The bot serves these itself on `HTTP_BIND` (container port 8080, published on th
 |---|---|
 | `/radio` | Joins your voice channel and plays the manele stream. If already playing in the server, moves to your channel. |
 | `/stop` | Stops, leaves the voice channel and deletes the Live message. |
-| `/now` | Shows the current song and the volume (only to you). |
-| `/volume level:<1-150>` (ro: `/volum nivel:`) | Sets the volume for the server, at once, and remembers it. You must be in the bot's voice channel; with nothing playing it is stored for next time. |
-| `/dedication for:<member> message:<preset> [text:<up to 60 chars>]` (ro: `/dedicatie pentru: mesaj: text:`) | Puts a dedication in the server's Live message for about 3 minutes. See [Dedications](#dedications). |
-| `/dedications state:<on\|off>` (ro: `/dedicatii stare:`) | Admins only (Manage Server): turns dedications on or off for the server. Default on. |
-| `/help` | The commands as a "VIP menu" and links to the site, terms and privacy (only to you). |
+| `/acum` | Shows the current song and the volume (only to you). |
+| `/volum nivel:<1-150>` | Sets the volume for the server, at once, and remembers it. You must be in the bot's voice channel; with nothing playing it is stored for next time. |
+| `/dedicatie pentru:<member> mesaj:<text>` | Puts a dedication in the server's Live message for about 3 minutes. `mesaj` is one free field with autocomplete: typing suggests the matching house lines (accent-insensitive, up to 25; a random handful before anything is typed); pick one or send your own words (up to 80 characters). See [Dedications](#dedications). |
+| `/dedicatii stare:<pornite\|oprite>` | Admins only (Manage Server): turns dedications on or off for the server. Default on. |
+| `/ajutor` | The commands as the "Meniu VIP" and links to the site, terms and privacy (only to you). |
 
-Language: command names and descriptions are English with Romanian localizations (Discord shows them by the user's client language). Replies and `/help` follow the invoking user's Discord language (`ro` gives Romanian, anything else English). The shared Live message and the lines the bot posts when it leaves follow the server's preferred locale, which is `en-US` unless the server is a Community server with its language set to Romanian. All texts live in `src/i18n.rs`.
+Language: Romanian only. Command names and descriptions are registered in Romanian with no localizations, so every Discord client shows the same names; replies, `/ajutor`, the Live message, the status and the lines the bot posts when it leaves are Romanian whatever the user's or the server's locale. All texts live in `src/i18n.rs`.
 
-Commands are registered globally on startup (can take up to an hour to show up the first time). Set `DEV_GUILD_ID` to also register them instantly on one test server.
+Commands are registered globally on startup with a bulk overwrite (`set_global_commands`): the registered set becomes exactly the list in `src/commands.rs`, so renamed or removed commands (the old English `/now`, `/help`, `/volume`, `/dedication`, `/dedications`) disappear. Discord can take a while to refresh clients (up to about an hour; restarting the client helps). Set `DEV_GUILD_ID` to also register them instantly on one test server, also as a bulk overwrite.
 
 Behavior:
 - Checks Connect + Speak permissions and the channel user limit before joining; stage channels are not supported yet.
@@ -62,11 +62,12 @@ The bot keeps a small JSON file (`STATE_FILE`, default `/data/state.json`, writt
 
 ### Dedications
 
-`/dedication` shows "Dedication from A for B: <preset line>" in the server's Live message for about 3 minutes; more wait in a queue of at most 5. The sender must be in the bot's voice channel while it plays, the target must be a non-bot member. Limits: one per user every 2 minutes, 5 per server every 10 minutes.
+`/dedicatie pentru:<member> mesaj:<text>` shows "Dedicație de la A pentru B: <message>" in the server's Live message for about 3 minutes; more wait in a queue of at most 5. The sender must be in the bot's voice channel while it plays, the target must be a non-bot member. Limits: one per user every 2 minutes, 5 per server every 10 minutes.
 
-- The optional free text is shown only in that server's Live message, and only if it passes a strict filter (`src/dedication.rs`, word list in `src/blocklist.txt`): no links or domains, no `@`/`#`, no invite or handle patterns, no runs of 5+ digits, no invisible or control characters, no shouting, no repeated-character spam, no blocked words (look-alike letters and digit substitutions are normalized first). Markdown is escaped. A refused text gets a reply saying why.
-- Outside the server only a reduced form exists, by construction (`PublicDedication` has no field for free text): the two display names reduced to letters, spaces and hyphens, at most 20 characters, or "un fan" when nothing usable is left, plus the preset line. It can take one slot of the bot's status (at most every other 5-minute slot, servers taking turns) and appears on the website under "Dedicații de la mese", where each server is "Masa N" (a salted hash of the server id, modulo 40, plus 1; never the name or id). The website list is the last 10, in memory only.
-- Admins switch dedications per server with `/dedications`. A server whose dedications were removed by its admins twice within an hour (turned off while some were showing, or the Live message deleted while it showed one) is left out of the status and the website for 24 hours.
+- `mesaj` is a free text field with autocomplete. While typing, the bot suggests the house lines (`PRESETS` in `src/i18n.rs`) that contain what was typed, ignoring case, diacritics and punctuation, prefix matches first, up to 25; before anything is typed, a random handful. The user can pick one or send their own words. Answers are computed in memory, far inside Discord's 3 s autocomplete limit.
+- A message equal to a house line (same normalization; letters held longer, like "văruleee", count once) is a preset dedication. Anything else is the user's own text: at most 80 characters, and only if it passes a strict filter (`src/dedication.rs`, word list in `src/blocklist.txt`): no links or domains, no `@`/`#`, no invite or handle patterns, no runs of 5+ digits, no invisible or control characters, no shouting, no repeated-character spam, no blocked words (look-alike letters and digit substitutions are normalized first). Markdown is escaped. A refused text gets a reply saying what to change.
+- Own text is shown only in that server's Live message. Outside the server only a reduced form exists, by construction (`PublicDedication` has no field for user text): the two display names reduced to letters, spaces and hyphens, at most 20 characters, or "un fan" when nothing usable is left, plus the preset line, or for own text only the neutral line "o dedicație cu mesaj personal, citit doar la masa lor". It can take one slot of the bot's status (template "Dedicație pentru B de la A", at most every other 5-minute slot, servers taking turns) and appears on the website under "Dedicații de la mese", where each server is "Masa N" (a salted hash of the server id, modulo 40, plus 1; never the name or id). The website list is the last 10, in memory only.
+- Admins switch dedications per server with `/dedicatii`. A server whose dedications were removed by its admins twice within an hour (turned off while some were showing, or the Live message deleted while it showed one) is left out of the status and the website for 24 hours.
 - Accepted dedications are logged at info level with the server id and the user id, never the text.
 - Global switches: `DEDICATIONS=0` (feature off), `DEDICATIONS_IN_PRESENCE=0`, `DEDICATIONS_ON_SITE=0`.
 
@@ -86,7 +87,7 @@ See [`.env.example`](.env.example).
 | `WEB_ONLY` | unset | `1` serves only the website (no token, no Discord connection). |
 | `DEV_GUILD_ID` | unset | Extra instant command registration on this guild. |
 | `HTTP_BIND` | `0.0.0.0:8080` | Web server bind address. |
-| `SITE_URL` | `https://davinci-fm.mario-theodor.ro` | Used in `/help` links. |
+| `SITE_URL` | `https://davinci-fm.mario-theodor.ro` | Used in `/ajutor` links. |
 | `CONTACT` | unset | Contact line on `/terms` and `/privacy`. |
 | `MAX_ACTIVE_GUILDS` | `0` | Max servers playing at once (0 = unlimited). |
 | `DFM_OPUS_BITRATE` | `96000` | Opus bitrate of the shared stream, bits per second (16000 to 256000). |

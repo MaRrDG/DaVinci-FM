@@ -1,94 +1,80 @@
-//! Slash command definitions and handlers. All wording comes from `i18n`: replies follow
-//! the invoking user's locale (`ro` -> Romanian, anything else -> English).
+//! Slash command definitions and handlers. The bot speaks Romanian only: command names,
+//! descriptions and replies are Romanian, with no localizations. All wording comes from
+//! `i18n`.
 
 use std::sync::Arc;
 
 use serenity::all::{
-    ChannelId, ChannelType, Colour, CommandDataOptionValue, CommandInteraction, CommandOptionType,
-    Context, CreateCommand, CreateCommandOption, CreateEmbed, CreateEmbedFooter,
-    CreateInteractionResponse, CreateInteractionResponseMessage, EditInteractionResponse,
-    GuildChannel, GuildId, InteractionContext, Permissions, UserId,
+    AutocompleteChoice, ChannelId, ChannelType, Colour, CommandDataOptionValue, CommandInteraction,
+    CommandOptionType, Context, CreateAutocompleteResponse, CreateCommand, CreateCommandOption,
+    CreateEmbed, CreateEmbedFooter, CreateInteractionResponse, CreateInteractionResponseMessage,
+    EditInteractionResponse, GuildChannel, GuildId, InteractionContext, Permissions, UserId,
 };
 use tracing::{debug, warn};
 
 use crate::config::{Config, INVITE_URL};
-use crate::dedication::{self, Dedication, Limited};
-use crate::i18n::{self, Key, Lang};
+use crate::dedication::{self, Dedication, Limited, Message};
+use crate::i18n::{self, Key};
 use crate::player::{now_embed, DedicateOutcome, PlayError, PlayOutcome, Player, VolumeOutcome};
 use crate::voice;
 
-/// Discord's locale code for Romanian.
-const RO: &str = "ro";
-
-fn command(name: &str, ro_name: Option<&str>, description: Key) -> CreateCommand {
-    let cmd = CreateCommand::new(name)
-        .description(i18n::plain(Lang::En, description))
-        .description_localized(RO, i18n::plain(Lang::Ro, description))
-        .contexts(vec![InteractionContext::Guild]);
-    match ro_name {
-        Some(ro) => cmd.name_localized(RO, ro),
-        None => cmd,
-    }
+/// Command and option names, as registered and as dispatched.
+pub mod names {
+    pub const RADIO: &str = "radio";
+    pub const STOP: &str = "stop";
+    pub const NOW: &str = "acum";
+    pub const HELP: &str = "ajutor";
+    pub const VOLUME: &str = "volum";
+    pub const LEVEL: &str = "nivel";
+    pub const DEDICATION: &str = "dedicatie";
+    pub const FOR: &str = "pentru";
+    pub const MESSAGE: &str = "mesaj";
+    pub const DEDICATIONS: &str = "dedicatii";
+    pub const STATE: &str = "stare";
+    /// Values of the `stare` choices.
+    pub const ON: &str = "pornite";
+    pub const OFF: &str = "oprite";
 }
 
-fn option(
-    kind: CommandOptionType,
-    name: &str,
-    ro_name: &str,
-    description: Key,
-) -> CreateCommandOption {
-    CreateCommandOption::new(kind, name, i18n::plain(Lang::En, description))
-        .name_localized(RO, ro_name)
-        .description_localized(RO, i18n::plain(Lang::Ro, description))
+fn command(name: &str, description: Key) -> CreateCommand {
+    CreateCommand::new(name)
+        .description(i18n::plain(description))
+        .contexts(vec![InteractionContext::Guild])
 }
 
-/// All slash commands, for registration: English by default, Romanian localizations.
+fn option(kind: CommandOptionType, name: &str, description: Key) -> CreateCommandOption {
+    CreateCommandOption::new(kind, name, i18n::plain(description))
+}
+
+/// All slash commands, for registration. Registering them replaces the whole set (bulk
+/// overwrite), so commands no longer listed here disappear.
 pub fn definitions() -> Vec<CreateCommand> {
-    let mut message = option(
-        CommandOptionType::String,
-        "message",
-        "mesaj",
-        Key::OptMessage,
-    )
-    .required(true);
-    for preset in i18n::PRESETS {
-        message = message.add_string_choice_localized(preset.en, preset.id, [(RO, preset.ro)]);
-    }
     vec![
-        command("radio", None, Key::CmdRadio),
-        command("stop", None, Key::CmdStop),
-        command("now", None, Key::CmdNow),
-        command("help", None, Key::CmdHelp),
-        command("volume", Some("volum"), Key::CmdVolume).add_option(
-            option(CommandOptionType::Integer, "level", "nivel", Key::OptLevel)
+        command(names::RADIO, Key::CmdRadio),
+        command(names::STOP, Key::CmdStop),
+        command(names::NOW, Key::CmdNow),
+        command(names::HELP, Key::CmdHelp),
+        command(names::VOLUME, Key::CmdVolume).add_option(
+            option(CommandOptionType::Integer, names::LEVEL, Key::OptLevel)
                 .min_int_value(u64::from(voice::MIN_VOLUME))
                 .max_int_value(u64::from(voice::MAX_VOLUME))
                 .required(true),
         ),
-        command("dedication", Some("dedicatie"), Key::CmdDedication)
+        command(names::DEDICATION, Key::CmdDedication)
+            .add_option(option(CommandOptionType::User, names::FOR, Key::OptFor).required(true))
             .add_option(
-                option(CommandOptionType::User, "for", "pentru", Key::OptFor).required(true),
-            )
-            .add_option(message)
-            .add_option(
-                option(CommandOptionType::String, "text", "text", Key::OptText)
+                option(CommandOptionType::String, names::MESSAGE, Key::OptMessage)
+                    .set_autocomplete(true)
+                    .min_length(1)
                     .max_length(dedication::MAX_TEXT_CHARS as u16)
-                    .required(false),
+                    .required(true),
             ),
-        command("dedications", Some("dedicatii"), Key::CmdDedications)
+        command(names::DEDICATIONS, Key::CmdDedications)
             .default_member_permissions(Permissions::MANAGE_GUILD)
             .add_option(
-                option(CommandOptionType::String, "state", "stare", Key::OptState)
-                    .add_string_choice_localized(
-                        i18n::plain(Lang::En, Key::StateOn),
-                        "on",
-                        [(RO, i18n::plain(Lang::Ro, Key::StateOn))],
-                    )
-                    .add_string_choice_localized(
-                        i18n::plain(Lang::En, Key::StateOff),
-                        "off",
-                        [(RO, i18n::plain(Lang::Ro, Key::StateOff))],
-                    )
+                option(CommandOptionType::String, names::STATE, Key::OptState)
+                    .add_string_choice(i18n::plain(Key::StateOn), names::ON)
+                    .add_string_choice(i18n::plain(Key::StateOff), names::OFF)
                     .required(true),
             ),
     ]
@@ -100,15 +86,14 @@ pub async fn handle(
     player: &Arc<Player>,
     config: &Config,
 ) {
-    let lang = Lang::from_locale(&cmd.locale);
     let result = match cmd.data.name.as_str() {
-        "radio" => radio(ctx, cmd, player, lang).await,
-        "stop" => stop(ctx, cmd, player, lang).await,
-        "now" => now(ctx, cmd, player, lang).await,
-        "help" => help(ctx, cmd, config, lang).await,
-        "volume" => volume(ctx, cmd, player, lang).await,
-        "dedication" => dedicate(ctx, cmd, player, lang).await,
-        "dedications" => dedications(ctx, cmd, player, lang).await,
+        names::RADIO => radio(ctx, cmd, player).await,
+        names::STOP => stop(ctx, cmd, player).await,
+        names::NOW => now(ctx, cmd, player).await,
+        names::HELP => help(ctx, cmd, config).await,
+        names::VOLUME => volume(ctx, cmd, player).await,
+        names::DEDICATION => dedicate(ctx, cmd, player).await,
+        names::DEDICATIONS => dedications(ctx, cmd, player).await,
         other => {
             debug!(command = other, "unknown command");
             Ok(())
@@ -116,6 +101,31 @@ pub async fn handle(
     };
     if let Err(e) = result {
         warn!(guild_id = ?cmd.guild_id, command = %cmd.data.name, error = %e, "command failed");
+    }
+}
+
+/// The autocomplete answer for what has been typed so far (pure, for tests).
+pub fn autocomplete_choices(command: &str, option: &str, typed: &str) -> Vec<AutocompleteChoice> {
+    if command != names::DEDICATION || option != names::MESSAGE {
+        return Vec::new();
+    }
+    dedication::suggest(typed, i18n::random())
+        .into_iter()
+        .map(|line| AutocompleteChoice::new(line, line))
+        .collect()
+}
+
+/// Autocomplete requests: answered at once from memory (Discord allows 3 s).
+pub async fn autocomplete(ctx: &Context, cmd: &CommandInteraction) {
+    let Some(focused) = cmd.data.autocomplete() else {
+        return;
+    };
+    let choices = autocomplete_choices(&cmd.data.name, focused.name, focused.value);
+    let response = CreateInteractionResponse::Autocomplete(
+        CreateAutocompleteResponse::new().set_choices(choices),
+    );
+    if let Err(e) = cmd.create_response(&ctx.http, response).await {
+        debug!(guild_id = ?cmd.guild_id, error = %e, "autocomplete answer failed");
     }
 }
 
@@ -151,15 +161,14 @@ async fn begin_guarded(
     ctx: &Context,
     cmd: &CommandInteraction,
     player: &Player,
-    lang: Lang,
 ) -> serenity::Result<Option<GuildId>> {
     let Some(guild_id) = cmd.guild_id else {
-        reply(ctx, cmd, &i18n::say(lang, Key::GuildOnly, &[])).await?;
+        reply(ctx, cmd, &i18n::say(Key::GuildOnly, &[])).await?;
         return Ok(None);
     };
     if let Some(left) = player.check_cooldown(guild_id) {
         let secs = format!("{:.0}", left.as_secs_f32().ceil().max(1.0));
-        reply(ctx, cmd, &i18n::say(lang, Key::Cooldown, &[("n", &secs)])).await?;
+        reply(ctx, cmd, &i18n::say(Key::Cooldown, &[("n", &secs)])).await?;
         return Ok(None);
     }
     defer(ctx, cmd).await?;
@@ -284,22 +293,21 @@ async fn radio(
     ctx: &Context,
     cmd: &CommandInteraction,
     player: &Arc<Player>,
-    lang: Lang,
 ) -> serenity::Result<()> {
-    let Some(guild_id) = begin_guarded(ctx, cmd, player, lang).await? else {
+    let Some(guild_id) = begin_guarded(ctx, cmd, player).await? else {
         return Ok(());
     };
-    let at = |key: Key, c: ChannelId| player.line(guild_id, lang, key, &[("c", &c.to_string())]);
+    let at = |key: Key, c: ChannelId| player.line(guild_id, key, &[("c", &c.to_string())]);
 
     let voice_channel = match check_join(ctx, guild_id, cmd.user.id).await {
         JoinCheck::Ok(c) => c,
         JoinCheck::NotInVoice => {
-            return edit(ctx, cmd, &player.line(guild_id, lang, Key::NotInVoice, &[])).await
+            return edit(ctx, cmd, &player.line(guild_id, Key::NotInVoice, &[])).await
         }
         JoinCheck::Stage(c) => return edit(ctx, cmd, &at(Key::Stage, c)).await,
         JoinCheck::NoPermission(c) => return edit(ctx, cmd, &at(Key::NoPermission, c)).await,
         JoinCheck::Full(c) => return edit(ctx, cmd, &at(Key::Full, c)).await,
-        JoinCheck::Unknown => return edit(ctx, cmd, &i18n::say(lang, Key::CannotCheck, &[])).await,
+        JoinCheck::Unknown => return edit(ctx, cmd, &i18n::say(Key::CannotCheck, &[])).await,
     };
 
     let can_post = can_post_embed(cmd);
@@ -313,8 +321,8 @@ async fn radio(
         Ok(PlayOutcome::Started) => at(Key::Started, voice_channel),
         Ok(PlayOutcome::Moved) => at(Key::Moved, voice_channel),
         Ok(PlayOutcome::AlreadyPlaying) => at(Key::AlreadyPlaying, voice_channel),
-        Err(PlayError::AtCapacity) => i18n::say(lang, Key::AtCapacity, &[]),
-        Err(PlayError::Join) => i18n::say(lang, Key::JoinFailed, &[]),
+        Err(PlayError::AtCapacity) => i18n::say(Key::AtCapacity, &[]),
+        Err(PlayError::Join) => i18n::say(Key::JoinFailed, &[]),
     };
     edit(ctx, cmd, &text).await
 }
@@ -323,9 +331,8 @@ async fn stop(
     ctx: &Context,
     cmd: &CommandInteraction,
     player: &Arc<Player>,
-    lang: Lang,
 ) -> serenity::Result<()> {
-    let Some(guild_id) = begin_guarded(ctx, cmd, player, lang).await? else {
+    let Some(guild_id) = begin_guarded(ctx, cmd, player).await? else {
         return Ok(());
     };
     let key = if player.stop(&ctx.http, guild_id).await {
@@ -333,17 +340,16 @@ async fn stop(
     } else {
         Key::NothingPlaying
     };
-    edit(ctx, cmd, &player.line(guild_id, lang, key, &[])).await
+    edit(ctx, cmd, &player.line(guild_id, key, &[])).await
 }
 
 async fn now(
     ctx: &Context,
     cmd: &CommandInteraction,
     player: &Arc<Player>,
-    lang: Lang,
 ) -> serenity::Result<()> {
     let Some(guild_id) = cmd.guild_id else {
-        return reply(ctx, cmd, &i18n::say(lang, Key::GuildOnly, &[])).await;
+        return reply(ctx, cmd, &i18n::say(Key::GuildOnly, &[])).await;
     };
     // The guild lock can be held by a voice join for a few seconds: defer first.
     defer(ctx, cmd).await?;
@@ -351,11 +357,11 @@ async fn now(
         Some(info) => cmd
             .edit_response(
                 &ctx.http,
-                EditInteractionResponse::new().embed(now_embed(lang, &info)),
+                EditInteractionResponse::new().embed(now_embed(&info)),
             )
             .await
             .map(|_| ()),
-        None => edit(ctx, cmd, &i18n::say(lang, Key::NothingPlayingHint, &[])).await,
+        None => edit(ctx, cmd, &i18n::say(Key::NothingPlayingHint, &[])).await,
     }
 }
 
@@ -377,24 +383,21 @@ async fn volume(
     ctx: &Context,
     cmd: &CommandInteraction,
     player: &Arc<Player>,
-    lang: Lang,
 ) -> serenity::Result<()> {
     let Some(guild_id) = cmd.guild_id else {
-        return reply(ctx, cmd, &i18n::say(lang, Key::GuildOnly, &[])).await;
+        return reply(ctx, cmd, &i18n::say(Key::GuildOnly, &[])).await;
     };
-    let Some(level) = int_option(cmd, "level").and_then(voice::parse_volume) else {
-        return reply(ctx, cmd, &i18n::say(lang, Key::VolumeInvalid, &[])).await;
+    let Some(level) = int_option(cmd, names::LEVEL).and_then(voice::parse_volume) else {
+        return reply(ctx, cmd, &i18n::say(Key::VolumeInvalid, &[])).await;
     };
     defer(ctx, cmd).await?;
     let caller_channel = user_voice_channel(ctx, guild_id, cmd.user.id);
     let n = level.to_string();
     let text = match player.set_volume(guild_id, caller_channel, level).await {
-        VolumeOutcome::Applied => {
-            player.line(guild_id, lang, i18n::volume_key(level), &[("n", &n)])
-        }
-        VolumeOutcome::Stored => i18n::say(lang, Key::VolumeStored, &[("n", &n)]),
+        VolumeOutcome::Applied => player.line(guild_id, i18n::volume_key(level), &[("n", &n)]),
+        VolumeOutcome::Stored => i18n::say(Key::VolumeStored, &[("n", &n)]),
         VolumeOutcome::NotInChannel(c) => {
-            i18n::say(lang, Key::VolumeNotInChannel, &[("c", &c.to_string())])
+            i18n::say(Key::VolumeNotInChannel, &[("c", &c.to_string())])
         }
     };
     edit(ctx, cmd, &text).await
@@ -411,12 +414,11 @@ async fn dedicate(
     ctx: &Context,
     cmd: &CommandInteraction,
     player: &Arc<Player>,
-    lang: Lang,
 ) -> serenity::Result<()> {
     let Some(guild_id) = cmd.guild_id else {
-        return reply(ctx, cmd, &i18n::say(lang, Key::GuildOnly, &[])).await;
+        return reply(ctx, cmd, &i18n::say(Key::GuildOnly, &[])).await;
     };
-    let say = |key: Key| i18n::say(lang, key, &[]);
+    let say = |key: Key| i18n::say(key, &[]);
     if !player.board().switches().enabled {
         return reply(ctx, cmd, &say(Key::DedicationsOffGlobal)).await;
     }
@@ -426,7 +428,7 @@ async fn dedicate(
 
     // Target: a human member of this guild.
     let target_id = cmd.data.options.iter().find_map(|o| match o.value {
-        CommandDataOptionValue::User(id) if o.name == "for" => Some(id),
+        CommandDataOptionValue::User(id) if o.name == names::FOR => Some(id),
         _ => None,
     });
     let resolved = &cmd.data.resolved;
@@ -438,29 +440,24 @@ async fn dedicate(
     if target_user.bot {
         return reply(ctx, cmd, &say(Key::DedicationTargetBot)).await;
     }
-    let Some(preset) = str_option(cmd, "message").and_then(i18n::preset) else {
-        return reply(ctx, cmd, &say(Key::DedicationTargetMissing)).await;
-    };
-    let text = match str_option(cmd, "text")
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-    {
-        Some(raw) => match dedication::filter_text(raw) {
-            Ok(text) => Some(text),
-            Err(why) => {
-                debug!(%guild_id, user_id = %cmd.user.id, ?why, "dedication text refused");
-                return reply(ctx, cmd, &say(why.key())).await;
-            }
-        },
-        None => None,
+    // A preset line (typed or picked from the suggestions) or the user's own words,
+    // which must pass the filter.
+    let message = match Message::classify(str_option(cmd, names::MESSAGE).unwrap_or_default()) {
+        Ok(message) => {
+            debug!(%guild_id, preset = message.is_preset(), "dedication message accepted");
+            message
+        }
+        Err(why) => {
+            debug!(%guild_id, user_id = %cmd.user.id, ?why, "dedication text refused");
+            return reply(ctx, cmd, &say(why.key())).await;
+        }
     };
 
     let author_nick = cmd.member.as_ref().and_then(|m| m.nick.as_deref());
     let dedication = Dedication::new(
         &display_name(author_nick, &cmd.user),
         &display_name(target_member.nick.as_deref(), target_user),
-        preset,
-        text,
+        message,
     );
     defer(ctx, cmd).await?;
     let caller_channel = user_voice_channel(ctx, guild_id, cmd.user.id);
@@ -468,17 +465,14 @@ async fn dedicate(
         .dedicate(guild_id, cmd.user.id, caller_channel, dedication)
         .await
     {
-        DedicateOutcome::Shown => player.line(guild_id, lang, Key::DedicationAccepted, &[]),
-        DedicateOutcome::Queued(n) => {
-            i18n::say(lang, Key::DedicationQueued, &[("n", &n.to_string())])
-        }
+        DedicateOutcome::Shown => player.line(guild_id, Key::DedicationAccepted, &[]),
+        DedicateOutcome::Queued(n) => i18n::say(Key::DedicationQueued, &[("n", &n.to_string())]),
         DedicateOutcome::NotPlaying => say(Key::DedicationNotPlaying),
         DedicateOutcome::NotInChannel(c) => {
-            i18n::say(lang, Key::DedicationNotInChannel, &[("c", &c.to_string())])
+            i18n::say(Key::DedicationNotInChannel, &[("c", &c.to_string())])
         }
         DedicateOutcome::QueueFull => say(Key::DedicationQueueFull),
         DedicateOutcome::Limited(Limited::User(wait)) => i18n::say(
-            lang,
             Key::DedicationUserLimit,
             &[("n", &wait.as_secs().max(1).to_string())],
         ),
@@ -491,10 +485,9 @@ async fn dedications(
     ctx: &Context,
     cmd: &CommandInteraction,
     player: &Arc<Player>,
-    lang: Lang,
 ) -> serenity::Result<()> {
     let Some(guild_id) = cmd.guild_id else {
-        return reply(ctx, cmd, &i18n::say(lang, Key::GuildOnly, &[])).await;
+        return reply(ctx, cmd, &i18n::say(Key::GuildOnly, &[])).await;
     };
     // Discord hides the command from members without Manage Server; check anyway, since
     // server admins can override command permissions.
@@ -503,17 +496,10 @@ async fn dedications(
         .as_ref()
         .and_then(|m| m.permissions)
         .is_some_and(|p| p.manage_guild());
-    let on = match str_option(cmd, "state") {
-        Some("on") if allowed => true,
-        Some("off") if allowed => false,
-        _ => {
-            return reply(
-                ctx,
-                cmd,
-                &i18n::say(lang, Key::DedicationsNeedPermission, &[]),
-            )
-            .await
-        }
+    let on = match str_option(cmd, names::STATE) {
+        Some(names::ON) if allowed => true,
+        Some(names::OFF) if allowed => false,
+        _ => return reply(ctx, cmd, &i18n::say(Key::DedicationsNeedPermission, &[])).await,
     };
     defer(ctx, cmd).await?;
     player.set_dedications(guild_id, on).await;
@@ -522,24 +508,23 @@ async fn dedications(
     } else {
         Key::DedicationsTurnedOff
     };
-    edit(ctx, cmd, &i18n::say(lang, key, &[])).await
+    edit(ctx, cmd, &i18n::say(key, &[])).await
 }
 
-/// `/help`: the commands as the "Meniu VIP" price list, like the website.
-pub fn help_embed(config: &Config, lang: Lang) -> CreateEmbed {
+/// `/ajutor`: the commands as the "Meniu VIP" price list, like the website.
+pub fn help_embed(config: &Config) -> CreateEmbed {
     let menu = format!(
         "{}\n\n*{}*",
-        i18n::plain(lang, Key::HelpMenu),
-        i18n::plain(lang, Key::HelpBill)
+        i18n::plain(Key::HelpMenu),
+        i18n::plain(Key::HelpBill)
     );
     CreateEmbed::new()
-        .title(i18n::plain(lang, Key::HelpTitle))
-        .description(i18n::plain(lang, Key::HelpIntro))
-        .field(i18n::plain(lang, Key::HelpMenuTitle), menu, false)
+        .title(i18n::plain(Key::HelpTitle))
+        .description(i18n::plain(Key::HelpIntro))
+        .field(i18n::plain(Key::HelpMenuTitle), menu, false)
         .field(
-            i18n::plain(lang, Key::HelpLinksTitle),
+            i18n::plain(Key::HelpLinksTitle),
             i18n::nth(
-                lang,
                 Key::HelpLinks,
                 0,
                 &[("site", &config.site_url), ("invite", INVITE_URL)],
@@ -547,20 +532,15 @@ pub fn help_embed(config: &Config, lang: Lang) -> CreateEmbed {
             false,
         )
         .colour(Colour::new(0xF39C12))
-        .footer(CreateEmbedFooter::new(i18n::plain(lang, Key::HelpFooter)))
+        .footer(CreateEmbedFooter::new(i18n::plain(Key::HelpFooter)))
 }
 
-async fn help(
-    ctx: &Context,
-    cmd: &CommandInteraction,
-    config: &Config,
-    lang: Lang,
-) -> serenity::Result<()> {
+async fn help(ctx: &Context, cmd: &CommandInteraction, config: &Config) -> serenity::Result<()> {
     cmd.create_response(
         &ctx.http,
         CreateInteractionResponse::Message(
             CreateInteractionResponseMessage::new()
-                .embed(help_embed(config, lang))
+                .embed(help_embed(config))
                 .ephemeral(true),
         ),
     )
@@ -577,7 +557,7 @@ mod tests {
     }
 
     #[test]
-    fn definitions_are_english_with_romanian_localizations() {
+    fn definitions_are_romanian_without_localizations() {
         let json = serde_json::to_value(definitions()).unwrap();
         let cmds = json.as_array().unwrap();
         let names: Vec<&str> = cmds.iter().filter_map(|c| c["name"].as_str()).collect();
@@ -586,46 +566,53 @@ mod tests {
             [
                 "radio",
                 "stop",
-                "now",
-                "help",
-                "volume",
-                "dedication",
-                "dedications"
+                "acum",
+                "ajutor",
+                "volum",
+                "dedicatie",
+                "dedicatii"
             ]
         );
+        // No localizations anywhere: every client sees the Romanian names.
+        for c in cmds.iter().chain(
+            cmds.iter()
+                .flat_map(|c| c["options"].as_array().into_iter().flatten()),
+        ) {
+            for key in ["name_localizations", "description_localizations"] {
+                assert!(
+                    c.get(key)
+                        .is_none_or(|l| l.as_object().is_none_or(serde_json::Map::is_empty)),
+                    "{key} on {}",
+                    c["name"]
+                );
+            }
+        }
         for c in cmds {
+            let name = c["name"].as_str().unwrap();
+            // Discord: lower-case, no spaces, 1-32 characters.
+            assert!(name
+                .chars()
+                .all(|ch| ch.is_ascii_lowercase() || ch == '-' || ch == '_'));
             let desc = c["description"].as_str().unwrap_or_default();
-            assert!(!desc.is_empty() && desc.chars().count() <= 100);
-            let ro = c["description_localizations"]["ro"]
-                .as_str()
-                .unwrap_or_default();
-            assert!(
-                !ro.is_empty() && ro.chars().count() <= 100 && ro != desc,
-                "{}",
-                c["name"]
-            );
+            assert!(!desc.is_empty() && desc.chars().count() <= 100, "{name}");
             let opts = c["options"].as_array().map_or(0, Vec::len);
-            let expected = match c["name"].as_str().unwrap() {
-                "volume" | "dedications" => 1,
-                "dedication" => 3,
+            let expected = match name {
+                "volum" | "dedicatii" => 1,
+                "dedicatie" => 2,
                 _ => 0,
             };
-            assert_eq!(opts, expected, "{} options", c["name"]);
+            assert_eq!(opts, expected, "{name} options");
+            for o in c["options"].as_array().into_iter().flatten() {
+                assert!(o["description"].as_str().unwrap().chars().count() <= 100);
+            }
         }
         assert_eq!(
             cmds[0]["description"],
-            "Join your voice channel and play manele, non-stop"
-        );
-        assert!(
-            cmds[0]["name_localizations"].get("ro").is_none(),
-            "radio keeps its name"
+            "Intră în canalul tău de voce și pornește manelele, non-stop"
         );
 
-        let volume = &cmds[4];
-        assert_eq!(volume["name_localizations"]["ro"], "volum");
-        let level = &volume["options"][0];
-        assert_eq!(level["name"], "level");
-        assert_eq!(level["name_localizations"]["ro"], "nivel");
+        let level = &cmds[4]["options"][0];
+        assert_eq!(level["name"], "nivel");
         assert_eq!(
             (level["min_value"].as_u64(), level["max_value"].as_u64()),
             (Some(1), Some(150))
@@ -633,53 +620,80 @@ mod tests {
         assert_eq!(level["required"], true);
 
         let dedication = &cmds[5];
-        assert_eq!(dedication["name_localizations"]["ro"], "dedicatie");
+        assert_eq!(dedication["options"][0]["name"], "pentru");
+        assert_eq!(dedication["options"][0]["required"], true);
         let message = &dedication["options"][1];
-        let choices = message["choices"].as_array().unwrap();
-        assert_eq!(choices.len(), i18n::PRESETS.len());
-        assert!(choices.len() <= 25, "Discord allows 25 choices");
-        for (choice, preset) in choices.iter().zip(i18n::PRESETS) {
-            assert_eq!(choice["value"], preset.id);
-            assert_eq!(choice["name"], preset.en);
-            assert_eq!(choice["name_localizations"]["ro"], preset.ro);
-        }
-        assert_eq!(dedication["options"][2]["max_length"], 60);
-        assert_eq!(dedication["options"][2]["required"], false);
+        assert_eq!(message["name"], "mesaj");
+        assert_eq!(message["type"], 3, "free string");
+        assert_eq!(message["autocomplete"], true);
+        assert_eq!(message["required"], true);
+        assert_eq!(message["max_length"], 80);
+        assert!(message
+            .get("choices")
+            .is_none_or(|c| c.as_array().is_none_or(Vec::is_empty)));
 
         let admin = &cmds[6];
-        assert_eq!(admin["name_localizations"]["ro"], "dedicatii");
         assert_eq!(
             admin["default_member_permissions"],
             Permissions::MANAGE_GUILD.bits().to_string()
         );
+        let state = &admin["options"][0];
+        assert_eq!(state["name"], "stare");
+        let choices: Vec<(&str, &str)> = state["choices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| (c["name"].as_str().unwrap(), c["value"].as_str().unwrap()))
+            .collect();
+        assert_eq!(choices, [("pornite", "pornite"), ("oprite", "oprite")]);
     }
 
     #[test]
-    fn help_is_the_vip_menu_with_links_in_both_languages() {
-        for lang in Lang::ALL {
-            let json = serde_json::to_value(help_embed(&cfg(), lang)).unwrap();
-            let menu = json["fields"][0]["value"].as_str().unwrap();
-            for cmd in ["`/radio`", "`/stop`", "`/now`", "`/help`"] {
-                assert!(menu.contains(cmd), "{cmd} missing ({lang:?})");
-            }
-            let links = json["fields"][1]["value"].as_str().unwrap();
-            assert!(links.contains("https://davinci-fm.mario-theodor.ro/terms"));
-            assert!(links.contains("https://davinci-fm.mario-theodor.ro/privacy"));
-            assert!(links.contains(INVITE_URL));
-            assert!(!json
-                .to_string()
-                .contains('{'.to_string().as_str().repeat(2).as_str()));
-            assert!(!links.contains("{site}") && !links.contains("{invite}"));
+    fn autocomplete_suggests_presets_for_the_message_only() {
+        let json = |c: Vec<AutocompleteChoice>| serde_json::to_value(c).unwrap();
+        let hits = json(autocomplete_choices("dedicatie", "mesaj", "dusmani"));
+        assert_eq!(hits.as_array().unwrap().len(), 1);
+        assert_eq!(hits[0]["name"], "pentru dușmani, să moară de ciudă");
+        assert_eq!(hits[0]["value"], "pentru dușmani, să moară de ciudă");
+        let idle = autocomplete_choices("dedicatie", "mesaj", "");
+        assert_eq!(idle.len(), dedication::IDLE_SUGGESTIONS);
+        assert!(autocomplete_choices("dedicatie", "pentru", "a").is_empty());
+        assert!(autocomplete_choices("volum", "mesaj", "a").is_empty());
+        // Every suggestion, sent back as is, is a preset.
+        for c in json(autocomplete_choices("dedicatie", "mesaj", "a"))
+            .as_array()
+            .unwrap()
+        {
+            let value = c["value"].as_str().unwrap();
+            assert!(Message::classify(value).unwrap().is_preset(), "{value}");
         }
-        let ro = serde_json::to_value(help_embed(&cfg(), Lang::Ro)).unwrap();
-        assert_eq!(ro["title"], "DaVinci FM · Meniu VIP");
-        let menu = ro["fields"][0]["value"].as_str().unwrap();
-        assert!(menu.contains("`/volum`") && menu.contains("`/dedicatie`"));
+    }
+
+    #[test]
+    fn help_is_the_vip_menu_with_links() {
+        let json = serde_json::to_value(help_embed(&cfg())).unwrap();
+        assert_eq!(json["title"], "DaVinci FM · Meniu VIP");
+        let menu = json["fields"][0]["value"].as_str().unwrap();
+        for cmd in [
+            "`/radio`",
+            "`/stop`",
+            "`/acum`",
+            "`/ajutor`",
+            "`/volum`",
+            "`/dedicatie`",
+            "`/dedicatii`",
+        ] {
+            assert!(menu.contains(cmd), "{cmd} missing");
+        }
+        for old in ["/now", "/help", "/volume", "/dedication`", "/dedications"] {
+            assert!(!json.to_string().contains(old), "{old} still named");
+        }
         assert!(menu.contains("Nota de plată: 0 lei"));
-        let en = serde_json::to_value(help_embed(&cfg(), Lang::En)).unwrap();
-        assert_eq!(en["title"], "DaVinci FM · VIP Menu");
-        let menu = en["fields"][0]["value"].as_str().unwrap();
-        assert!(menu.contains("`/volume`") && menu.contains("`/dedication`"));
+        let links = json["fields"][1]["value"].as_str().unwrap();
+        assert!(links.contains("https://davinci-fm.mario-theodor.ro/terms"));
+        assert!(links.contains("https://davinci-fm.mario-theodor.ro/privacy"));
+        assert!(links.contains(INVITE_URL));
+        assert!(!links.contains("{site}") && !links.contains("{invite}"));
     }
 
     #[test]
@@ -688,12 +702,12 @@ mod tests {
             song: None,
             volume: 100,
         };
-        let mut texts = vec![serde_json::to_string(&definitions()).unwrap()];
-        for lang in Lang::ALL {
-            texts.push(serde_json::to_string(&help_embed(&cfg(), lang)).unwrap());
-            texts.push(serde_json::to_string(&live_embed(lang, Some("Song"), "line")).unwrap());
-            texts.push(serde_json::to_string(&now_embed(lang, &info)).unwrap());
-        }
+        let mut texts = vec![
+            serde_json::to_string(&definitions()).unwrap(),
+            serde_json::to_string(&help_embed(&cfg())).unwrap(),
+            serde_json::to_string(&live_embed(Some("Song"), "line")).unwrap(),
+            serde_json::to_string(&now_embed(&info)).unwrap(),
+        ];
         let checked = texts.len();
         // Source files which hold or build user-facing text (comments aside).
         for source in [include_str!("commands.rs"), include_str!("i18n.rs")] {

@@ -1,20 +1,28 @@
-//! User dedications (`/dedication`): text filter, public-safe names, limits and queues.
+//! User dedications (`/dedicatie`): message classification, autocomplete, text filter,
+//! public-safe names, limits and queues.
 //!
-//! A dedication is shown in three places with different rules:
-//! * the guild's own Live message: display names, the preset line and optionally a short
-//!   free text which passed [`filter_text`];
+//! A dedication's message is either one of the house [`Preset`] lines (typed or picked
+//! from the autocomplete suggestions) or the user's own text. It is shown in three places
+//! with different rules:
+//! * the guild's own Live message: display names and the message; own text only after it
+//!   passed [`filter_text`];
 //! * the bot's global presence and the website: only a [`PublicDedication`], which by
-//!   construction holds nothing but two [`SafeName`]s and a preset line. There is no way
-//!   to put user-written text into it.
+//!   construction holds nothing but two [`SafeName`]s and a [`PublicLine`]: a preset line,
+//!   or the bare fact that there was a personal message. There is no way to put
+//!   user-written text into it.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::i18n::{self, Key, Lang, Preset};
+use crate::i18n::{self, Key, Preset};
 
-/// Longest accepted free text, in characters.
-pub const MAX_TEXT_CHARS: usize = 60;
+/// Longest accepted own text, in characters.
+pub const MAX_TEXT_CHARS: usize = 80;
+/// Most suggestions Discord takes in one autocomplete answer.
+pub const MAX_SUGGESTIONS: usize = 25;
+/// Suggestions offered before anything is typed.
+pub const IDLE_SUGGESTIONS: usize = 6;
 /// Longest name shown publicly.
 pub const MAX_PUBLIC_NAME_CHARS: usize = 20;
 /// Longest display name shown in the guild's own message.
@@ -381,6 +389,94 @@ pub fn filter_text(raw: &str) -> Result<FreeText, Reject> {
     Ok(FreeText(escape_markdown(&collapsed)))
 }
 
+/// Text reduced for comparing messages: folded (case, diacritics, look-alikes), anything
+/// but letters and digits read as a space, spaces collapsed, and letters held longer
+/// ("văruleee", "varuleeeee") counted once.
+fn normalize(text: &str) -> String {
+    fold(text)
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .map(collapse_repeats)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The preset whose line `text` is, ignoring case, diacritics, punctuation and spacing.
+pub fn matching_preset(text: &str) -> Option<&'static Preset> {
+    let wanted = normalize(text);
+    if wanted.is_empty() {
+        return None;
+    }
+    i18n::PRESETS.iter().find(|p| normalize(p.text()) == wanted)
+}
+
+/// Autocomplete for `/dedicatie mesaj:`: the preset lines containing what was typed so
+/// far (accent-insensitive), those starting with it first, at most [`MAX_SUGGESTIONS`].
+/// Nothing typed yet: a random handful. `rnd` picks the handful.
+pub fn suggest(typed: &str, rnd: u64) -> Vec<&'static str> {
+    let wanted = normalize(typed);
+    if wanted.is_empty() {
+        let mut all: Vec<&'static str> = i18n::PRESETS.iter().map(Preset::text).collect();
+        // Fisher-Yates driven by a xorshift of `rnd`.
+        let mut x = rnd | 1;
+        for i in (1..all.len()).rev() {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            all.swap(i, (x % (i as u64 + 1)) as usize);
+        }
+        all.truncate(IDLE_SUGGESTIONS);
+        return all;
+    }
+    let mut hits: Vec<(bool, &'static str)> = i18n::PRESETS
+        .iter()
+        .filter_map(|p| {
+            let line = normalize(p.text());
+            line.contains(&wanted)
+                .then(|| (!line.starts_with(&wanted), p.text()))
+        })
+        .collect();
+    // Stable: within each group the house order stays.
+    hits.sort_by_key(|(later, _)| *later);
+    hits.into_iter()
+        .map(|(_, text)| text)
+        .take(MAX_SUGGESTIONS)
+        .collect()
+}
+
+/// A dedication's message, as submitted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Message {
+    /// One of the house lines: may be shown outside the guild.
+    Preset(&'static Preset),
+    /// The user's own words, filtered: never leaves the guild.
+    Own(FreeText),
+}
+
+impl Message {
+    /// A preset when the text is one (normalized), else own text through [`filter_text`].
+    pub fn classify(raw: &str) -> Result<Self, Reject> {
+        match matching_preset(raw) {
+            Some(p) => Ok(Self::Preset(p)),
+            None => filter_text(raw).map(Self::Own),
+        }
+    }
+
+    pub fn is_preset(&self) -> bool {
+        matches!(self, Self::Preset(_))
+    }
+
+    /// What may be said about the message outside its guild.
+    fn public(&self) -> PublicLine {
+        match self {
+            Self::Preset(p) => PublicLine::Preset(p),
+            Self::Own(_) => PublicLine::Personal,
+        }
+    }
+}
+
 /// A display name for the guild's own message: no mentions, no markdown, no hidden
 /// characters, at most 32 characters. `None` if nothing is left.
 pub fn guild_name(display: &str) -> Option<String> {
@@ -395,7 +491,7 @@ pub fn guild_name(display: &str) -> Option<String> {
 }
 
 /// A name fit for the global presence and the website: letters, spaces and hyphens only,
-/// at most 20 characters, clean of links and blocked words. Anything else is "a fan".
+/// at most 20 characters, clean of links and blocked words. Anything else is "un fan".
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SafeName(Option<String>);
 
@@ -422,40 +518,54 @@ impl SafeName {
         }
     }
 
-    /// The name, or "un fan" / "a fan".
-    pub fn show(&self, lang: Lang) -> &str {
-        self.0.as_deref().unwrap_or(i18n::plain(lang, Key::Fan))
+    /// The name, or "un fan".
+    pub fn show(&self) -> &str {
+        self.0.as_deref().unwrap_or(i18n::plain(Key::Fan))
+    }
+}
+
+/// What the public form says about the message. Carries no user text: a personal message
+/// is reduced to the fact that there was one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PublicLine {
+    Preset(&'static Preset),
+    Personal,
+}
+
+impl PublicLine {
+    /// The website's line: the preset, or a neutral house line.
+    pub fn site_text(self) -> &'static str {
+        match self {
+            Self::Preset(p) => p.text(),
+            Self::Personal => i18n::plain(Key::SitePersonal),
+        }
     }
 }
 
 /// The only form of a dedication which may leave its guild (presence, website):
-/// sanitized names and a preset line. It cannot carry free text.
+/// sanitized names and a [`PublicLine`]. It cannot carry free text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublicDedication {
     from: SafeName,
     to: SafeName,
-    preset: &'static Preset,
+    line: PublicLine,
 }
 
 impl PublicDedication {
-    pub fn new(from_display: &str, to_display: &str, preset: &'static Preset) -> Self {
+    pub fn new(from_display: &str, to_display: &str, line: PublicLine) -> Self {
         Self {
             from: SafeName::from_display(from_display),
             to: SafeName::from_display(to_display),
-            preset,
+            line,
         }
     }
 
-    /// Status text: fixed template and names only (the presence is global: Romanian).
+    /// Status text: fixed template and names only, whatever the message was.
     pub fn presence_text(&self) -> String {
         i18n::nth(
-            Lang::Ro,
             Key::PresenceDedication,
             0,
-            &[
-                ("t", self.to.show(Lang::Ro)),
-                ("a", self.from.show(Lang::Ro)),
-            ],
+            &[("t", self.to.show()), ("a", self.from.show())],
         )
     }
 }
@@ -466,27 +576,22 @@ pub struct Dedication {
     pub public: PublicDedication,
     from: String,
     to: String,
-    text: Option<FreeText>,
+    message: Message,
 }
 
 impl Dedication {
-    pub fn new(
-        from_display: &str,
-        to_display: &str,
-        preset: &'static Preset,
-        text: Option<FreeText>,
-    ) -> Self {
+    pub fn new(from_display: &str, to_display: &str, message: Message) -> Self {
         Self {
-            public: PublicDedication::new(from_display, to_display, preset),
+            public: PublicDedication::new(from_display, to_display, message.public()),
             from: guild_name(from_display).unwrap_or_default(),
             to: guild_name(to_display).unwrap_or_default(),
-            text,
+            message,
         }
     }
 
     /// The line for the guild's Live message.
-    pub fn live_line(&self, lang: Lang) -> String {
-        let fan = i18n::plain(lang, Key::Fan);
+    pub fn live_line(&self) -> String {
+        let fan = i18n::plain(Key::Fan);
         let name = |n: &'_ str| {
             if n.is_empty() {
                 fan.to_owned()
@@ -495,17 +600,16 @@ impl Dedication {
             }
         };
         let (from, to) = (name(&self.from), name(&self.to));
-        let mut args = vec![
-            ("a", from.as_str()),
-            ("t", to.as_str()),
-            ("m", self.public.preset.text(lang)),
-        ];
-        match &self.text {
-            Some(text) => {
-                args.push(("x", text.as_str()));
-                i18n::nth(lang, Key::UserDedicationText, 0, &args)
+        let args = [("a", from.as_str()), ("t", to.as_str())];
+        match &self.message {
+            Message::Preset(p) => {
+                i18n::nth(Key::UserDedication, 0, &[args[0], args[1], ("m", p.text())])
             }
-            None => i18n::nth(lang, Key::UserDedication, 0, &args),
+            Message::Own(text) => i18n::nth(
+                Key::UserDedicationText,
+                0,
+                &[args[0], args[1], ("x", text.as_str())],
+            ),
         }
     }
 }
@@ -708,9 +812,9 @@ impl Board {
             inner.recent.push_front(SiteEntry {
                 guild,
                 table: table_number(guild),
-                from: dedication.from.show(Lang::Ro).to_owned(),
-                to: dedication.to.show(Lang::Ro).to_owned(),
-                line: dedication.preset.ro,
+                from: dedication.from.show().to_owned(),
+                to: dedication.to.show().to_owned(),
+                line: dedication.line.site_text(),
                 at: unix,
             });
             inner.recent.truncate(SITE_MAX);
@@ -847,7 +951,12 @@ mod tests {
         for (text, why) in cases {
             assert_eq!(filter_text(text), Err(*why), "{text:?}");
         }
-        let long = "a b ".repeat(16);
+        let long = "a b ".repeat(21);
+        assert_eq!(
+            filter_text(&"a b ".repeat(20)).map(|_| ()),
+            Ok(()),
+            "80 is fine"
+        );
         assert_eq!(filter_text(&long), Err(Length));
     }
 
@@ -879,7 +988,7 @@ mod tests {
 
     #[test]
     fn public_names_keep_letters_only_or_fall_back() {
-        let name = |s| SafeName::from_display(s).show(Lang::Ro).to_owned();
+        let name = |s| SafeName::from_display(s).show().to_owned();
         assert_eq!(name("Mario"), "Mario");
         assert_eq!(name("Ștefan cel Mare"), "Ștefan cel Mare");
         assert_eq!(name("  Ana-Maria  "), "Ana-Maria");
@@ -898,7 +1007,7 @@ mod tests {
             "Un Nume Foarte Lung"
         );
         assert_eq!(name("Maximilian-Alexandru Popescu").chars().count(), 20);
-        assert_eq!(SafeName::from_display("#1").show(Lang::En), "a fan");
+        assert_eq!(SafeName::from_display("#1").show(), "un fan");
         for s in ["Mario", "xX_Sorinel_Xx 2007", "Ion 😀 Pop", "a.b/c d-e"] {
             let shown = name(s);
             assert!(
@@ -923,29 +1032,33 @@ mod tests {
         assert_eq!(guild_name(&"x".repeat(80)).unwrap().chars().count(), 32);
     }
 
+    fn preset_msg() -> Message {
+        Message::Preset(preset())
+    }
+
     #[test]
     fn free_text_never_reaches_the_public_form() {
         let secret = "text liber secret";
-        let text = filter_text(secret).ok();
-        assert!(text.is_some());
-        let d = Dedication::new("Mario", "Sorinel", preset(), text);
+        let message = Message::classify(secret).unwrap();
+        assert!(!message.is_preset());
+        let d = Dedication::new("Mario", "Sorinel", message);
         // The guild sees it...
-        assert!(d.live_line(Lang::Ro).contains(secret));
         assert_eq!(
-            Dedication::new("Mario", "Sorinel", preset(), None).live_line(Lang::Ro),
+            d.live_line(),
+            "Dedicație de la Mario pentru Sorinel: „text liber secret”"
+        );
+        assert_eq!(
+            Dedication::new("Mario", "Sorinel", preset_msg()).live_line(),
             "Dedicație de la Mario pentru Sorinel: să-ți meargă bine, valoare"
         );
         // ...the presence and the website cannot: the public form has no field for it.
-        let PublicDedication {
-            from,
-            to,
-            preset: p,
-        } = d.public.clone();
+        let PublicDedication { from, to, line } = d.public.clone();
+        assert_eq!((from.show(), to.show()), ("Mario", "Sorinel"));
+        assert_eq!(line, PublicLine::Personal);
         assert_eq!(
-            (from.show(Lang::Ro), to.show(Lang::Ro)),
-            ("Mario", "Sorinel")
+            line.site_text(),
+            "o dedicație cu mesaj personal, citit doar la masa lor"
         );
-        assert_eq!(p.id, preset().id);
         assert_eq!(
             d.public.presence_text(),
             "Dedicație pentru Sorinel de la Mario"
@@ -953,28 +1066,149 @@ mod tests {
 
         let board = Board::new(Switches::default());
         board.accept(1, 2, &d.public, Instant::now(), 1_700_000_000);
-        let site = format!("{:?}", board.site());
-        assert!(!site.contains(secret));
+        let site = board.site().unwrap();
+        assert!(!format!("{site:?}").contains("secret"));
+        assert_eq!(site[0].line, i18n::plain(Key::SitePersonal));
         let presence = board
             .take_for_presence(Instant::now())
             .unwrap()
             .presence_text();
-        assert!(!presence.contains(secret));
+        assert!(!presence.contains("secret"));
+        assert_eq!(presence, "Dedicație pentru Sorinel de la Mario");
+
+        // A preset keeps its line in public.
+        let d = Dedication::new("Mario", "Sorinel", preset_msg());
+        assert_eq!(d.public.line, PublicLine::Preset(preset()));
+        assert_eq!(d.public.line.site_text(), preset().text());
 
         // Hostile names never get out either.
-        let d = Dedication::new("vino pe discord.gg/x", "0722123456", preset(), None);
+        let d = Dedication::new("vino pe discord.gg/x", "0722123456", preset_msg());
         assert_eq!(
             d.public.presence_text(),
             "Dedicație pentru un fan de la un fan"
         );
     }
 
+    #[test]
+    fn presets_are_recognized_typed_any_way() {
+        let first = preset();
+        for typed in [
+            "să-ți meargă bine, valoare",
+            "sa-ti mearga bine valoare",
+            "  SA TI MEARGA BINE, VALOARE!!  ",
+            "Să-ți   meargă bine... valoare",
+        ] {
+            assert_eq!(
+                Message::classify(typed),
+                Ok(Message::Preset(first)),
+                "{typed:?}"
+            );
+        }
+        // Every preset, as suggested, classifies as itself.
+        for p in i18n::PRESETS {
+            assert_eq!(Message::classify(p.text()), Ok(Message::Preset(p)));
+        }
+        // Close is not equal: own text, filtered.
+        for own in [
+            "să-ți meargă bine, valoare mare",
+            "sa-ti mearga bine",
+            "valoare",
+        ] {
+            assert!(
+                matches!(Message::classify(own), Ok(Message::Own(_))),
+                "{own:?}"
+            );
+        }
+        // Own text goes through the filter.
+        assert_eq!(
+            Message::classify("intra pe discord.gg/abc"),
+            Err(Reject::Link)
+        );
+        assert_eq!(Message::classify(&"x y ".repeat(25)), Err(Reject::Length));
+        assert_eq!(Message::classify("  "), Err(Reject::Length));
+    }
+
+    #[test]
+    fn ciorba_preset_survives_undiacritized_typing() {
+        let ciorba = i18n::PRESETS
+            .iter()
+            .find(|p| p.text() == "să o ai în ciorbă, văruleee")
+            .expect("ciorbă preset");
+        for typed in [
+            "sa o ai in ciorba varuleee",
+            "sa o ai in ciorba varule",
+            "sa o ai in ciorba varulee",
+            "sa o ai in ciorba varuleeeeeee",
+            "Sa o ai in ciorba, VARULEEE!",
+            "să o ai în ciorbă văruleeee...",
+        ] {
+            assert_eq!(
+                Message::classify(typed),
+                Ok(Message::Preset(ciorba)),
+                "{typed:?}"
+            );
+        }
+        let d = Dedication::new(
+            "Mario",
+            "Hochland",
+            Message::classify("sa o ai in ciorba varuleee").unwrap(),
+        );
+        assert_eq!(d.public.line.site_text(), "să o ai în ciorbă, văruleee");
+        assert!(suggest("ciorba", 1).contains(&ciorba.text()));
+        assert!(suggest("varulee", 1).contains(&ciorba.text()));
+    }
+
+    #[test]
+    fn autocomplete_matches_prefix_middle_and_diacritics() {
+        // Prefix, and prefix matches come first.
+        let s = suggest("pentru", 0);
+        assert!(s.len() >= 3);
+        assert!(s.iter().all(|l| normalize(l).contains("pentru")));
+        let first_non_prefix = s.iter().position(|l| !normalize(l).starts_with("pentru"));
+        if let Some(i) = first_non_prefix {
+            assert!(s[i..].iter().all(|l| !normalize(l).starts_with("pentru")));
+        }
+        assert_eq!(s[0], "pentru dușmani, să moară de ciudă");
+        // Middle of a line.
+        assert_eq!(suggest("norocul", 0), ["să te țină norocul și semnalul"]);
+        assert_eq!(suggest("de ciud", 0), ["pentru dușmani, să moară de ciudă"]);
+        // Accent-insensitive both ways.
+        assert_eq!(suggest("dusmani", 0), suggest("dușmani", 0));
+        assert_eq!(suggest("DUSMANI", 0), ["pentru dușmani, să moară de ciudă"]);
+        assert_eq!(suggest("șeful", 0), ["pentru șeful, că el plătește"]);
+        assert_eq!(suggest("seful", 0), ["pentru șeful, că el plătește"]);
+        // Nothing matching: nothing to suggest, the user's own text stands.
+        assert!(suggest("zzz qqq", 0).is_empty());
+        // At most 25, and every line is a preset.
+        for typed in ["a", "e", " ", ""] {
+            let s = suggest(typed, 7);
+            assert!(s.len() <= MAX_SUGGESTIONS);
+            assert!(s
+                .iter()
+                .all(|l| i18n::PRESETS.iter().any(|p| p.text() == *l)));
+        }
+    }
+
+    #[test]
+    fn autocomplete_without_input_offers_a_random_handful() {
+        let mut seen = std::collections::HashSet::new();
+        for rnd in 0..200u64 {
+            let s = suggest("", rnd.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            assert_eq!(s.len(), IDLE_SUGGESTIONS.min(i18n::PRESETS.len()));
+            let mut unique = s.clone();
+            unique.sort_unstable();
+            unique.dedup();
+            assert_eq!(unique.len(), s.len(), "no duplicates");
+            seen.insert(s[0]);
+        }
+        assert!(seen.len() > 5, "the handful changes");
+    }
+
     fn sample(n: usize) -> Dedication {
         Dedication::new(
             &format!("Autor{}", "a".repeat(n % 3)),
             "Sorinel",
-            &i18n::PRESETS[n % 5],
-            None,
+            Message::Preset(&i18n::PRESETS[n % 5]),
         )
     }
 
@@ -1047,8 +1281,8 @@ mod tests {
     fn presence_is_fair_across_guilds_and_skips_struck_guilds() {
         let board = Board::new(Switches::default());
         let t0 = Instant::now();
-        let d = |from: &str| PublicDedication::new(from, "Sorinel", preset());
-        let who = |p: Option<PublicDedication>| p.map(|p| p.from.show(Lang::Ro).to_owned());
+        let d = |from: &str| PublicDedication::new(from, "Sorinel", PublicLine::Preset(preset()));
+        let who = |p: Option<PublicDedication>| p.map(|p| p.from.show().to_owned());
 
         // Guild 1 is busy, guild 2 sends one: each gets a turn, newest per guild.
         board.accept(1, 10, &d("Unu"), t0, 0);
@@ -1115,7 +1349,7 @@ mod tests {
             let d = PublicDedication::new(
                 &format!("Autor{}", "x".repeat(n as usize % 4)),
                 "Sorinel",
-                &i18n::PRESETS[n as usize],
+                PublicLine::Preset(&i18n::PRESETS[n as usize]),
             );
             board.accept(n % 3 + 1, n, &d, t0, 1000 + n);
         }
@@ -1126,7 +1360,7 @@ mod tests {
         for e in &site {
             assert!((1..=TABLES).contains(&e.table));
             assert_eq!(e.table, table_number(e.guild));
-            assert!(i18n::PRESETS.iter().any(|p| p.ro == e.line));
+            assert!(i18n::PRESETS.iter().any(|p| p.text() == e.line));
         }
         // Dedications turned off in guild 2: its lines disappear.
         board.hide_guild(2);
@@ -1181,11 +1415,7 @@ mod tests {
         }
         // The house copy itself must pass.
         for p in i18n::PRESETS {
-            assert!(
-                !has_blocked_word(&fold(p.ro)) && !has_blocked_word(&fold(p.en)),
-                "{}",
-                p.id
-            );
+            assert!(!has_blocked_word(&fold(p.text())), "{}", p.text());
         }
     }
 }

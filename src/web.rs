@@ -588,7 +588,14 @@ mod tests {
         assert!(pages.index.contains(&escape_html(INVITE_URL)));
         assert!(pages.index.contains("Adaugă pe server"));
         assert!(pages.index.contains("prefers-reduced-motion"));
-        for cmd in ["/radio", "/stop", "/now", "/help", "/volum", "/dedicatie"] {
+        for cmd in [
+            "/radio",
+            "/stop",
+            "/acum",
+            "/ajutor",
+            "/volum",
+            "/dedicatie",
+        ] {
             assert!(
                 pages.index.contains(&format!("<code>{cmd}</code>")),
                 "{cmd}"
@@ -686,8 +693,11 @@ mod tests {
         }
 
         fn accept(&self, guild: u64, from: &str, to: &str, text: Option<&str>, unix: u64) {
-            let text = text.map(|t| dedication::filter_text(t).unwrap());
-            let d = Dedication::new(from, to, &i18n::PRESETS[0], text);
+            let message = match text {
+                Some(t) => dedication::Message::classify(t).unwrap(),
+                None => dedication::Message::Preset(&i18n::PRESETS[0]),
+            };
+            let d = Dedication::new(from, to, message);
             // Unique user per call: the rate limit is not what these tests are about.
             self.board
                 .accept(guild, unix, &d.public, std::time::Instant::now(), unix);
@@ -753,7 +763,8 @@ mod tests {
         assert_eq!(list[0]["at"], 2_000, "newest first");
         assert_eq!(list[1]["from"], "Mario");
         assert_eq!(list[1]["to"], "Sorinel");
-        assert_eq!(list[1]["line"], i18n::PRESETS[0].ro);
+        assert_eq!(list[1]["line"], i18n::plain(i18n::Key::SitePersonal));
+        assert_eq!(list[0]["line"], i18n::PRESETS[0].text());
         assert_eq!(list[1]["table"], dedication::table_number(111));
         for entry in list {
             let fields: Vec<&str> = entry

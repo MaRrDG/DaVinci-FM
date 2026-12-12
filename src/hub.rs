@@ -471,7 +471,7 @@ impl FormatReader for OpusFeed {
 
 /// A songbird input playing a subscriber. It is Opus-coded with 20 ms frames, so songbird
 /// forwards the hub's frames as they are while the track is alone at volume 1.0, and
-/// decodes and re-encodes them itself otherwise (`/volume`).
+/// decodes and re-encodes them itself otherwise (`/volum`).
 pub fn input(sub: Subscriber) -> Result<Input, String> {
     use songbird::input::codecs::{get_codec_registry, get_probe};
 

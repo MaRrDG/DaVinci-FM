@@ -40,6 +40,8 @@ impl Handler {
         if self.commands_registered.swap(true, Ordering::SeqCst) {
             return;
         }
+        // Bulk overwrite: the registered set becomes exactly `definitions()`, so renamed
+        // or removed commands disappear (globally and on the dev guild).
         match Command::set_global_commands(&ctx.http, commands::definitions()).await {
             Ok(cmds) => info!(count = cmds.len(), "global commands registered"),
             Err(e) => {
@@ -126,8 +128,12 @@ impl EventHandler for Handler {
     }
 
     async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
-        if let Interaction::Command(cmd) = interaction {
-            commands::handle(&ctx, &cmd, &self.player, &self.config).await;
+        match interaction {
+            Interaction::Command(cmd) => {
+                commands::handle(&ctx, &cmd, &self.player, &self.config).await;
+            }
+            Interaction::Autocomplete(cmd) => commands::autocomplete(&ctx, &cmd).await,
+            _ => {}
         }
     }
 }
