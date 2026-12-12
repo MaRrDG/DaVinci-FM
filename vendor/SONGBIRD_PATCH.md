@@ -31,7 +31,7 @@ Compared with the crates.io package:
 
 Nothing else is touched: RTP sequence numbers, timestamps, nonces, encryption (transport and DAVE) and the mixer's timing are exactly upstream. The pacer only sees finished, encrypted packets and copies them.
 
-To see the exact diff against a pristine copy:
+In this repository's history the commit `chore(vendor): add pristine songbird 0.6.1` holds the unmodified package, so `git diff <that commit> HEAD -- vendor/songbird` is the whole patch. Against a pristine copy on disk:
 
 ```sh
 diff -ru ~/.cargo/registry/src/index.crates.io-*/songbird-0.6.1 vendor/songbird
