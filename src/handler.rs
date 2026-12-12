@@ -1,7 +1,9 @@
 //! Serenity gateway event handler.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serenity::all::{
     Command, Context, EventHandler, Guild, GuildId, Interaction, Ready, UnavailableGuild,
@@ -15,11 +17,16 @@ use crate::config::Config;
 use crate::player::Player;
 use crate::web::Stats;
 
+/// How long after startup a saved session may still be resumed (its guild's data has to
+/// arrive from the gateway first). After that it is forgotten.
+const RESUME_WINDOW: Duration = Duration::from_secs(120);
+
 pub struct Handler {
     pub player: Arc<Player>,
     pub config: Arc<Config>,
     pub stats: Arc<Stats>,
     pub commands_registered: AtomicBool,
+    pub started: AtomicBool,
 }
 
 impl Handler {
@@ -51,19 +58,54 @@ impl Handler {
             }
         }
     }
+
+    /// Once per process, on the first READY.
+    fn on_first_ready(&self, ready: &Ready) {
+        if self.started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // With a single shard READY lists every guild the bot is in: state kept for any
+        // other guild belongs to a server that removed the bot while it was offline.
+        if ready.shard.is_none_or(|s| s.total == 1) {
+            let present: HashSet<u64> = ready.guilds.iter().map(|g| g.id.get()).collect();
+            for guild in self.player.store().guilds() {
+                if !present.contains(&guild) {
+                    info!(
+                        guild_id = guild,
+                        "no longer in this guild, forgetting its state"
+                    );
+                    self.player.store().remove_guild(guild);
+                }
+            }
+        }
+        // Saved sessions are resumed guild by guild in `guild_create`, when the cache has
+        // that guild's voice states. Whatever has not come back by then is dropped.
+        let player = self.player.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(RESUME_WINDOW).await;
+            player.forget_unresumed();
+        });
+    }
 }
 
 #[async_trait]
 impl EventHandler for Handler {
     async fn ready(&self, ctx: Context, ready: Ready) {
         info!(user = %ready.user.name, guilds = ready.guilds.len(), "gateway ready");
+        self.player.set_cache(&ctx.cache);
         self.refresh_guild_count(&ctx);
+        self.on_first_ready(&ready);
         self.register_commands(&ctx).await;
         self.stats.ready.store(true, Ordering::Relaxed);
     }
 
-    async fn guild_create(&self, ctx: Context, _guild: Guild, _is_new: Option<bool>) {
+    async fn guild_create(&self, ctx: Context, guild: Guild, _is_new: Option<bool>) {
         self.refresh_guild_count(&ctx);
+        // The cache now holds this guild's channels and voice states.
+        if self.player.store().playing(guild.id.get()).is_some() {
+            let player = self.player.clone();
+            tokio::spawn(async move { player.resume_guild(&ctx, guild.id).await });
+        }
     }
 
     async fn guild_delete(&self, ctx: Context, incomplete: UnavailableGuild, _full: Option<Guild>) {
@@ -79,7 +121,7 @@ impl EventHandler for Handler {
             return;
         };
         self.player
-            .on_voice_update(&ctx, guild_id, new.user_id, new.channel_id)
+            .on_voice_update(&ctx, guild_id, new.user_id, new.channel_id, new.mute)
             .await;
     }
 

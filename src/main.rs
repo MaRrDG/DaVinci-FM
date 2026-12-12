@@ -1,12 +1,16 @@
 //! DaVinci FM: streams live Radio Tequila into Discord voice channels.
 
+mod bench;
 mod commands;
 mod config;
+mod dedication;
 mod handler;
 mod hub;
+mod i18n;
 mod jitter;
 mod nowplaying;
 mod player;
+mod state;
 mod station;
 mod upstream;
 mod voice;
@@ -17,15 +21,18 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
-use serenity::all::{ActivityData, GatewayIntents};
+use serenity::all::{ActivityData, GatewayIntents, ShardManager};
 use serenity::Client;
 use songbird::{SerenityInit, Songbird};
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
 use crate::config::Config;
+use crate::dedication::Board;
 use crate::handler::Handler;
+use crate::i18n::PresenceKind;
 use crate::player::Player;
+use crate::state::Store;
 use crate::web::Stats;
 
 fn main() -> ExitCode {
@@ -57,6 +64,17 @@ fn main() -> ExitCode {
         };
     }
 
+    // Diagnostic: CPU cost of decoding and of one Opus encode (README: "Scaling notes").
+    if std::env::args().nth(1).as_deref() == Some("--bench-audio") {
+        return match bench::parse_secs(std::env::args().nth(2).as_deref()) {
+            Ok(secs) => bench::run(secs),
+            Err(e) => {
+                eprintln!("usage: davinci-fm --bench-audio [seconds]: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     let config = match Config::from_env() {
         Ok(c) => Arc::new(c),
         Err(e) => {
@@ -83,6 +101,8 @@ async fn run(config: Arc<Config>) -> ExitCode {
     info!(
         version = web::VERSION,
         auto_leave_secs = config.auto_leave.as_secs(),
+        muted_leave_secs = config.muted_leave.as_secs(),
+        dedications = config.dedications.enabled,
         opus_bitrate = config.opus.bitrate,
         opus_complexity = config.opus.complexity,
         max_active_guilds = config.max_active_guilds,
@@ -97,6 +117,8 @@ async fn run(config: Arc<Config>) -> ExitCode {
         }
     };
     let stats = Arc::new(Stats::default());
+    // Same encoder cost when songbird has to re-encode (a guild's volume is not 100%).
+    songbird::driver::set_opus_complexity(config.opus.complexity);
     let songbird = Songbird::serenity();
     let now_cache = Arc::new(nowplaying::NowCache::new(http_client.clone()));
     // One upstream connection, decode and Opus encode for all guilds (README: "Scaling notes").
@@ -104,10 +126,20 @@ async fn run(config: Arc<Config>) -> ExitCode {
         Arc::new(upstream::HttpMp3::new(http_client, config.opus)),
         hub::IDLE_GRACE,
     );
+    // Sessions and per-guild settings survive restarts in a small JSON file. The website
+    // alone has nothing to remember.
+    let store = Arc::new(if config.web_only {
+        Store::in_memory()
+    } else {
+        Store::open(&config.state_file)
+    });
+    let board = Arc::new(Board::new(config.dedications));
     let player = Arc::new(Player::new(
         songbird.clone(),
         hub,
         now_cache.clone(),
+        store,
+        board.clone(),
         stats.clone(),
         &config,
     ));
@@ -116,7 +148,9 @@ async fn run(config: Arc<Config>) -> ExitCode {
     {
         let config = config.clone();
         let stats = stats.clone();
-        tokio::spawn(async move { web::serve(&config, stats, now_cache).await });
+        // Live numbers and dedications only exist where the bot runs.
+        let live = (!config.web_only).then(|| player.clone() as Arc<dyn web::Live>);
+        tokio::spawn(async move { web::serve(&config, stats, now_cache, live).await });
     }
 
     if config.web_only {
@@ -144,11 +178,12 @@ async fn run(config: Arc<Config>) -> ExitCode {
         config: config.clone(),
         stats: stats.clone(),
         commands_registered: AtomicBool::new(false),
+        started: AtomicBool::new(false),
     };
     let intents = GatewayIntents::GUILDS | GatewayIntents::GUILD_VOICE_STATES;
     let mut client = match Client::builder(&config.token, intents)
         .event_handler(handler)
-        .activity(ActivityData::listening("/radio · DaVinci FM"))
+        .activity(activity(i18n::PRESENCE[0].0, i18n::PRESENCE[0].1))
         .register_songbird_with(songbird)
         .await
     {
@@ -161,6 +196,7 @@ async fn run(config: Arc<Config>) -> ExitCode {
 
     let shard_manager = client.shard_manager.clone();
     let http = client.http.clone();
+    tokio::spawn(rotate_presence(shard_manager.clone(), board));
     tokio::spawn(async move {
         wait_for_shutdown().await;
         info!("shutdown signal received, leaving voice channels");
@@ -182,6 +218,47 @@ async fn run(config: Arc<Config>) -> ExitCode {
         Err(e) => {
             error!(error = %e, "Discord client stopped with an error");
             ExitCode::FAILURE
+        }
+    }
+}
+
+/// How often the bot's status changes: one gateway update per shard per interval.
+const PRESENCE_EVERY: Duration = Duration::from_secs(300);
+
+fn activity(kind: PresenceKind, text: &str) -> ActivityData {
+    match kind {
+        PresenceKind::Listening => ActivityData::listening(text),
+        PresenceKind::Playing => ActivityData::playing(text),
+        PresenceKind::Watching => ActivityData::watching(text),
+        PresenceKind::Custom => ActivityData::custom(text),
+    }
+}
+
+/// Rotates the status through the house lines, never the same twice in a row. A user's
+/// dedication (fixed template, sanitized names) may take a slot, at most every other one.
+async fn rotate_presence(shard_manager: Arc<ShardManager>, board: Arc<Board>) {
+    let mut line = 0;
+    let mut dedication_last = true;
+    let mut interval = tokio::time::interval(PRESENCE_EVERY);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    interval.tick().await; // the client starts with the first line
+    loop {
+        interval.tick().await;
+        let dedication = if dedication_last {
+            None
+        } else {
+            board.take_for_presence(std::time::Instant::now())
+        };
+        dedication_last = dedication.is_some();
+        let next = match dedication {
+            Some(d) => ActivityData::custom(d.presence_text()),
+            None => {
+                line = i18n::pick_other(i18n::PRESENCE.len(), Some(line), i18n::random());
+                activity(i18n::PRESENCE[line].0, i18n::PRESENCE[line].1)
+            }
+        };
+        for runner in shard_manager.runners.lock().await.values() {
+            runner.runner_tx.set_activity(Some(next.clone()));
         }
     }
 }

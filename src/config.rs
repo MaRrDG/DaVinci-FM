@@ -1,13 +1,18 @@
 //! Configuration from environment variables.
 
 use std::fmt;
+use std::path::PathBuf;
 use std::time::Duration;
+
+use crate::dedication::Switches;
 
 use crate::upstream::{OpusSettings, MAX_OPUS_BITRATE, MIN_OPUS_BITRATE};
 
 pub const DEFAULT_SITE_URL: &str = "https://davinci-fm.mario-theodor.ro";
 pub const DEFAULT_HTTP_BIND: &str = "0.0.0.0:8080";
 pub const DEFAULT_AUTO_LEAVE_SECS: u64 = 90;
+pub const DEFAULT_MUTED_LEAVE_SECS: u64 = 120;
+pub const DEFAULT_STATE_FILE: &str = "/data/state.json";
 pub const INVITE_URL: &str = "https://discord.com/oauth2/authorize?client_id=1581330677645705361&scope=bot+applications.commands&permissions=3230720";
 
 #[derive(Clone)]
@@ -24,6 +29,12 @@ pub struct Config {
     pub web_only: bool,
     /// Encoder settings for the shared stream (and songbird's own encoder).
     pub opus: OpusSettings,
+    /// Leave after being server-muted for this long.
+    pub muted_leave: Duration,
+    /// Where sessions and per-guild settings are kept across restarts.
+    pub state_file: PathBuf,
+    /// `DEDICATIONS`, `DEDICATIONS_IN_PRESENCE`, `DEDICATIONS_ON_SITE` (all on by default).
+    pub dedications: Switches,
 }
 
 // Never print the token.
@@ -39,6 +50,9 @@ impl fmt::Debug for Config {
             .field("max_active_guilds", &self.max_active_guilds)
             .field("web_only", &self.web_only)
             .field("opus", &self.opus)
+            .field("muted_leave", &self.muted_leave)
+            .field("state_file", &self.state_file)
+            .field("dedications", &self.dedications)
             .finish()
     }
 }
@@ -107,6 +121,24 @@ impl Config {
                 .filter(|c| *c <= 10)
                 .ok_or_else(|| format!("DFM_OPUS_COMPLEXITY must be 0 to 10, got {v:?}"))?;
         }
+        let muted_leave_secs = match non_empty("MUTED_LEAVE_SECS") {
+            Some(v) => v.parse::<u64>().map_err(|_| {
+                format!("MUTED_LEAVE_SECS must be a whole number of seconds, got {v:?}")
+            })?,
+            None => DEFAULT_MUTED_LEAVE_SECS,
+        };
+        // A switch is on unless set to 0/false/no/off.
+        let switch = |k: &str| {
+            !matches!(
+                non_empty(k).map(|v| v.to_ascii_lowercase()).as_deref(),
+                Some("0" | "false" | "no" | "off")
+            )
+        };
+        let dedications = Switches {
+            enabled: switch("DEDICATIONS"),
+            presence: switch("DEDICATIONS_IN_PRESENCE"),
+            site: switch("DEDICATIONS_ON_SITE"),
+        };
         let site_url = non_empty("SITE_URL")
             .unwrap_or_else(|| DEFAULT_SITE_URL.to_owned())
             .trim_end_matches('/')
@@ -122,6 +154,11 @@ impl Config {
             max_active_guilds,
             web_only,
             opus,
+            muted_leave: Duration::from_secs(muted_leave_secs),
+            state_file: PathBuf::from(
+                non_empty("STATE_FILE").unwrap_or_else(|| DEFAULT_STATE_FILE.to_owned()),
+            ),
+            dedications,
         })
     }
 }
@@ -149,6 +186,27 @@ mod tests {
         assert_eq!(c.max_active_guilds, 0);
         assert_eq!(c.contact, None);
         assert_eq!(c.opus, OpusSettings::default());
+        assert_eq!(c.muted_leave, Duration::from_secs(120));
+        assert_eq!(c.state_file, PathBuf::from("/data/state.json"));
+        assert_eq!(c.dedications, Switches::default());
+    }
+
+    #[test]
+    fn state_mute_and_dedication_switches() {
+        let c = cfg(&[
+            ("DISCORD_TOKEN", "t"),
+            ("STATE_FILE", "/tmp/s.json"),
+            ("MUTED_LEAVE_SECS", "30"),
+            ("DEDICATIONS_IN_PRESENCE", "0"),
+            ("DEDICATIONS_ON_SITE", "false"),
+        ])
+        .unwrap();
+        assert_eq!(c.state_file, PathBuf::from("/tmp/s.json"));
+        assert_eq!(c.muted_leave, Duration::from_secs(30));
+        assert!(c.dedications.enabled && !c.dedications.presence && !c.dedications.site);
+        let c = cfg(&[("DISCORD_TOKEN", "t"), ("DEDICATIONS", "0")]).unwrap();
+        assert!(!c.dedications.enabled);
+        assert!(cfg(&[("DISCORD_TOKEN", "t"), ("MUTED_LEAVE_SECS", "x")]).is_err());
     }
 
     #[test]

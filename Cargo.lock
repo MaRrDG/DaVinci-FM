@@ -565,6 +565,7 @@ dependencies = [
  "pulldown-cmark",
  "reqwest",
  "rubato",
+ "serde",
  "serde_json",
  "serenity",
  "songbird",

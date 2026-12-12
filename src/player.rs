@@ -1,0 +1,1296 @@
+//! Per-guild playback sessions: join, play the shared hub stream, the Live message,
+//! volume, dedications, auto-leave and resuming after a restart. The upstream connection
+//! itself (mirrors, reconnects) lives in `hub`.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serenity::all::{
+    Cache, ChannelId, ChannelType, Colour, Context, CreateEmbed, CreateEmbedFooter, CreateMessage,
+    EditMessage, GuildId, Http, MessageId, Permissions, UserId,
+};
+use serenity::async_trait;
+use songbird::driver::Bitrate;
+use songbird::events::{Event, EventContext, EventHandler as VoiceEventHandler, TrackEvent};
+use songbird::tracks::{Track, TrackHandle};
+use songbird::{CoreEvent, Songbird};
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
+use tracing::{debug, info, warn};
+
+use crate::config::Config;
+use crate::dedication::{self, Board, Dedication, Limited};
+use crate::hub::{self, Hub, HubEvent};
+use crate::i18n::{self, Key, Lang};
+use crate::nowplaying::NowCache;
+use crate::state::{Playing, Store};
+use crate::station::{self, MAX_FAILURES};
+use crate::voice::{self, AutoLeave, MuteTimer, Occupant, Resume};
+use crate::web::Stats;
+
+/// Interval of the per-guild housekeeping tick (song lookup, line rotation).
+const POLL_EVERY: Duration = Duration::from_secs(15);
+/// Playback time after which a guild's track failure counter is reset.
+const HEALTHY_AFTER: Duration = hub::HEALTHY_AFTER;
+/// Per-guild cooldown for /radio and /stop.
+pub const COMMAND_COOLDOWN: Duration = Duration::from_secs(3);
+/// How long one house "dedication" joke stays in the Live message. Together with the
+/// dedication slot this keeps message edits to one every few minutes per guild.
+pub const JOKE_EVERY: Duration = Duration::from_secs(300);
+
+/// Shared HTTP client for the stream and `/currentsong`.
+/// No total timeout (streams are endless); a read timeout catches stalled streams.
+pub fn http_client() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .user_agent(concat!("DaVinciFM/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(30))
+        .build()
+}
+
+/// One active radio session in a guild.
+pub struct Session {
+    id: u64,
+    /// For work started by a timer or the hub rather than by a gateway event.
+    ctx: Context,
+    pub voice_channel: ChannelId,
+    text_channel: ChannelId,
+    can_post: bool,
+    message_id: Option<MessageId>,
+    pub song: Option<String>,
+    /// Language of everything posted in the guild (its preferred locale).
+    lang: Lang,
+    track: Option<TrackHandle>,
+    failures: u32,
+    attempt: u64,
+    /// Which house joke line is up, and since when.
+    joke: usize,
+    joke_since: Instant,
+    dedications: dedication::Queue,
+    poller: Option<JoinHandle<()>>,
+    leave_timer: Option<JoinHandle<()>>,
+    mute_timer: Option<JoinHandle<()>>,
+}
+
+#[derive(Default)]
+pub struct Slot {
+    pub session: Option<Session>,
+}
+
+#[derive(Debug)]
+pub enum PlayError {
+    AtCapacity,
+    Join,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PlayOutcome {
+    /// Joined and started streaming.
+    Started,
+    /// Was already playing elsewhere in the guild; moved to the caller's channel.
+    Moved,
+    /// Was already playing in the caller's channel.
+    AlreadyPlaying,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum VolumeOutcome {
+    /// Applied to the playing track.
+    Applied,
+    /// Nothing is playing: remembered for next time.
+    Stored,
+    /// The caller is not in the bot's voice channel.
+    NotInChannel(ChannelId),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum DedicateOutcome {
+    /// On screen now.
+    Shown,
+    /// Waiting behind this many.
+    Queued(usize),
+    NotPlaying,
+    NotInChannel(ChannelId),
+    QueueFull,
+    Limited(Limited),
+}
+
+/// What `/now` shows.
+pub struct NowInfo {
+    pub song: Option<String>,
+    pub volume: u16,
+}
+
+/// What happens to a session's state and message when it ends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// Really over: delete the Live message, forget the session.
+    Over,
+    /// Over, but the Live message stays (it now says why).
+    OverKeepMessage,
+    /// The process is restarting: delete the message, remember the session to resume it.
+    Restart,
+    /// The bot is no longer in the guild: touch nothing there.
+    Removed,
+}
+
+pub struct Player {
+    songbird: Arc<Songbird>,
+    hub: Arc<Hub>,
+    now_cache: Arc<NowCache>,
+    store: Arc<Store>,
+    board: Arc<Board>,
+    stats: Arc<Stats>,
+    auto_leave: Duration,
+    muted_leave: Duration,
+    max_active: usize,
+    opus_bitrate: u32,
+    slots: StdMutex<HashMap<GuildId, Arc<Mutex<Slot>>>>,
+    cooldowns: StdMutex<HashMap<GuildId, Instant>>,
+    /// Where each session plays, for listener counts without taking session locks.
+    channels: StdMutex<HashMap<GuildId, ChannelId>>,
+    /// Guilds already offered a resume in this process.
+    resumed: StdMutex<HashSet<GuildId>>,
+    /// Last variant used per guild and message, so lines do not repeat back to back.
+    last_lines: StdMutex<HashMap<(GuildId, Key), usize>>,
+    cache: OnceLock<Arc<Cache>>,
+    next_id: AtomicU64,
+}
+
+fn lock_std<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+impl Player {
+    pub fn new(
+        songbird: Arc<Songbird>,
+        hub: Arc<Hub>,
+        now_cache: Arc<NowCache>,
+        store: Arc<Store>,
+        board: Arc<Board>,
+        stats: Arc<Stats>,
+        config: &Config,
+    ) -> Self {
+        Self {
+            songbird,
+            hub,
+            now_cache,
+            store,
+            board,
+            stats,
+            auto_leave: config.auto_leave,
+            muted_leave: config.muted_leave,
+            max_active: config.max_active_guilds,
+            opus_bitrate: config.opus.bitrate,
+            slots: StdMutex::default(),
+            cooldowns: StdMutex::default(),
+            channels: StdMutex::default(),
+            resumed: StdMutex::default(),
+            last_lines: StdMutex::default(),
+            cache: OnceLock::new(),
+            next_id: AtomicU64::new(1),
+        }
+    }
+
+    /// Gives the player the gateway cache (listener counts for the website).
+    pub fn set_cache(&self, cache: &Arc<Cache>) {
+        let _ = self.cache.set(Arc::clone(cache));
+    }
+
+    pub fn board(&self) -> &Arc<Board> {
+        &self.board
+    }
+
+    pub fn store(&self) -> &Arc<Store> {
+        &self.store
+    }
+
+    /// Reacts to hub notifications for as long as the hub lives.
+    pub fn watch_hub(self: &Arc<Self>, mut events: UnboundedReceiver<HubEvent>) {
+        let player = Arc::clone(self);
+        tokio::spawn(async move {
+            while let Some(event) = events.recv().await {
+                match event {
+                    HubEvent::GaveUp => player.on_hub_gave_up().await,
+                }
+            }
+        });
+    }
+
+    /// The upstream is down for good: tell every playing guild and leave.
+    async fn on_hub_gave_up(&self) {
+        let slots: Vec<(GuildId, Arc<Mutex<Slot>>)> = lock_std(&self.slots)
+            .iter()
+            .map(|(g, s)| (*g, Arc::clone(s)))
+            .collect();
+        for (guild_id, slot) in slots {
+            let mut slot = slot.lock().await;
+            if let Some(mut session) = self.take(guild_id, &mut slot) {
+                warn!(%guild_id, "stream unavailable, leaving");
+                let http = session.ctx.http.clone();
+                self.show_unavailable(&http, guild_id, &mut session).await;
+                self.teardown(&http, guild_id, session, End::OverKeepMessage)
+                    .await;
+            }
+        }
+    }
+
+    fn slot(&self, guild_id: GuildId) -> Arc<Mutex<Slot>> {
+        lock_std(&self.slots).entry(guild_id).or_default().clone()
+    }
+
+    pub fn playing(&self) -> usize {
+        self.stats.playing.load(Ordering::Relaxed)
+    }
+
+    /// Non-bot members currently in the bot's voice channels (from the gateway cache).
+    pub fn listeners(&self) -> usize {
+        let Some(cache) = self.cache.get() else {
+            return 0;
+        };
+        let channels: Vec<(GuildId, ChannelId)> = lock_std(&self.channels)
+            .iter()
+            .map(|(g, c)| (*g, *c))
+            .collect();
+        channels
+            .into_iter()
+            .filter_map(|(g, c)| humans_in(cache, g, c))
+            .sum()
+    }
+
+    /// A variant of `key` for `guild_id`, never the one used there last time.
+    pub fn line(&self, guild_id: GuildId, lang: Lang, key: Key, args: &[(&str, &str)]) -> String {
+        let mut last = lock_std(&self.last_lines);
+        let prev = last.get(&(guild_id, key)).copied();
+        let (idx, text) = i18n::say_other(lang, key, prev, args);
+        last.insert((guild_id, key), idx);
+        text
+    }
+
+    /// Returns the remaining cooldown, or records this command and returns `None`.
+    pub fn check_cooldown(&self, guild_id: GuildId) -> Option<Duration> {
+        let now = Instant::now();
+        let mut map = lock_std(&self.cooldowns);
+        let remaining =
+            voice::cooldown_remaining(map.get(&guild_id).copied(), now, COMMAND_COOLDOWN);
+        if remaining.is_none() {
+            map.insert(guild_id, now);
+            // Keep the map small on long-running bots.
+            if map.len() > 1024 {
+                map.retain(|_, t| now.saturating_duration_since(*t) < COMMAND_COOLDOWN);
+            }
+        }
+        remaining
+    }
+
+    fn install(&self, guild_id: GuildId, slot: &mut Slot, session: Session) {
+        lock_std(&self.channels).insert(guild_id, session.voice_channel);
+        if slot.session.is_none() {
+            let n = self.stats.playing.fetch_add(1, Ordering::Relaxed) + 1;
+            info!(playing = n, "active voice connections changed");
+        }
+        slot.session = Some(session);
+    }
+
+    fn take(&self, guild_id: GuildId, slot: &mut Slot) -> Option<Session> {
+        let s = slot.session.take();
+        if s.is_some() {
+            lock_std(&self.channels).remove(&guild_id);
+            let n = self
+                .stats
+                .playing
+                .fetch_sub(1, Ordering::Relaxed)
+                .saturating_sub(1);
+            info!(playing = n, "active voice connections changed");
+        }
+        s
+    }
+
+    fn remember(&self, guild_id: GuildId, session: &Session) {
+        lock_std(&self.channels).insert(guild_id, session.voice_channel);
+        self.store.set_playing(
+            guild_id.get(),
+            Playing {
+                voice_channel: session.voice_channel.get(),
+                text_channel: session.text_channel.get(),
+            },
+        );
+    }
+
+    /// For /now: `None` when nothing is playing here.
+    pub async fn now(&self, guild_id: GuildId) -> Option<NowInfo> {
+        let slot = self.slot(guild_id);
+        let slot = slot.lock().await;
+        slot.session.as_ref().map(|s| NowInfo {
+            song: s.song.clone(),
+            volume: self.store.volume(guild_id.get()),
+        })
+    }
+
+    /// Start playing, or move to the caller's channel if already playing in this guild.
+    pub async fn play(
+        self: &Arc<Self>,
+        ctx: &Context,
+        guild_id: GuildId,
+        voice_channel: ChannelId,
+        text_channel: ChannelId,
+        can_post: bool,
+    ) -> Result<PlayOutcome, PlayError> {
+        let slot_arc = self.slot(guild_id);
+        let mut slot = slot_arc.lock().await;
+
+        if slot.session.is_none() && self.max_active > 0 && self.playing() >= self.max_active {
+            return Err(PlayError::AtCapacity);
+        }
+
+        let in_same_channel = slot
+            .session
+            .as_ref()
+            .is_some_and(|s| s.voice_channel == voice_channel)
+            && self.songbird.get(guild_id).is_some();
+
+        if !in_same_channel {
+            if let Err(e) = self.songbird.join(guild_id, voice_channel).await {
+                warn!(%guild_id, %voice_channel, error = %e, "voice join failed");
+                if let Some(old) = self.take(guild_id, &mut slot) {
+                    self.teardown(&ctx.http, guild_id, old, End::Over).await;
+                } else {
+                    let _ = self.songbird.remove(guild_id).await;
+                    self.store.clear_playing(guild_id.get());
+                }
+                return Err(PlayError::Join);
+            }
+            if let Some(call) = self.songbird.get(guild_id) {
+                let mut call = call.lock().await;
+                if let Err(e) = call.deafen(true).await {
+                    debug!(%guild_id, error = %e, "self-deafen failed");
+                }
+                // Only used when songbird has to re-encode (volume other than 100%).
+                call.set_bitrate(Bitrate::Bits(self.opus_bitrate as i32));
+            }
+        }
+
+        if let Some(session) = slot.session.as_mut() {
+            // Already streaming: keep the stream, just follow the caller.
+            session.voice_channel = voice_channel;
+            if session.text_channel != text_channel && can_post {
+                if let Some(old) = session.message_id.take() {
+                    delete_message(&ctx.http, guild_id, session.text_channel, old).await;
+                }
+                session.text_channel = text_channel;
+                session.can_post = true;
+                self.show_message(&ctx.http, guild_id, session).await;
+            }
+            self.remember(guild_id, session);
+            self.evaluate_auto_leave(ctx, guild_id, session);
+            let outcome = if in_same_channel {
+                PlayOutcome::AlreadyPlaying
+            } else {
+                PlayOutcome::Moved
+            };
+            info!(%guild_id, %voice_channel, ?outcome, "radio requested while playing");
+            return Ok(outcome);
+        }
+
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        if let Some(call) = self.songbird.get(guild_id) {
+            call.lock().await.add_global_event(
+                Event::Core(CoreEvent::DriverDisconnect),
+                DriverLost {
+                    player: Arc::clone(self),
+                    ctx: ctx.clone(),
+                    guild_id,
+                    session_id: id,
+                },
+            );
+        }
+        let lang = guild_lang(&ctx.cache, guild_id);
+        let mut session = Session {
+            id,
+            ctx: ctx.clone(),
+            voice_channel,
+            text_channel,
+            can_post,
+            message_id: None,
+            song: None,
+            lang,
+            track: None,
+            failures: 0,
+            attempt: 0,
+            joke: i18n::pick_other(Key::JokeDedication.pool(lang).len(), None, i18n::random()),
+            joke_since: Instant::now(),
+            dedications: dedication::Queue::default(),
+            poller: None,
+            leave_timer: None,
+            mute_timer: None,
+        };
+        info!(%guild_id, %voice_channel, "starting radio");
+        self.start_stream(ctx, guild_id, &mut session).await;
+        self.show_message(&ctx.http, guild_id, &mut session).await;
+        session.poller = Some(tokio::spawn(poll_loop(
+            Arc::clone(self),
+            ctx.clone(),
+            guild_id,
+            id,
+        )));
+        self.evaluate_auto_leave(ctx, guild_id, &mut session);
+        let muted = bot_server_muted(&ctx.cache, guild_id);
+        self.evaluate_mute(guild_id, &mut session, muted);
+        self.remember(guild_id, &session);
+        self.install(guild_id, &mut slot, session);
+        Ok(PlayOutcome::Started)
+    }
+
+    /// Stop and leave. Returns false if nothing was playing.
+    pub async fn stop(&self, http: &Http, guild_id: GuildId) -> bool {
+        let slot = self.slot(guild_id);
+        let mut slot = slot.lock().await;
+        match self.take(guild_id, &mut slot) {
+            Some(session) => {
+                info!(%guild_id, "stopped by command");
+                self.teardown(http, guild_id, session, End::Over).await;
+                true
+            }
+            None => {
+                // Not tracked, but songbird might still hold a stale call.
+                let _ = self.songbird.remove(guild_id).await;
+                self.store.clear_playing(guild_id.get());
+                false
+            }
+        }
+    }
+
+    /// Bot was removed from the guild: drop all state without touching its channels.
+    pub async fn forget_guild(&self, http: &Http, guild_id: GuildId) {
+        let slot = self.slot(guild_id);
+        {
+            let mut slot = slot.lock().await;
+            if let Some(session) = self.take(guild_id, &mut slot) {
+                info!(%guild_id, "guild removed, cleaning up");
+                self.teardown(http, guild_id, session, End::Removed).await;
+            }
+        }
+        lock_std(&self.slots).remove(&guild_id);
+        lock_std(&self.cooldowns).remove(&guild_id);
+        lock_std(&self.last_lines).retain(|(g, _), _| *g != guild_id);
+        self.store.remove_guild(guild_id.get());
+        self.board.hide_guild(guild_id.get());
+    }
+
+    /// Leave everywhere and delete Live messages (graceful shutdown). The sessions stay
+    /// in the state file, so the next start resumes them.
+    pub async fn shutdown(&self, http: &Http) {
+        let slots: Vec<(GuildId, Arc<Mutex<Slot>>)> = lock_std(&self.slots)
+            .iter()
+            .map(|(g, s)| (*g, Arc::clone(s)))
+            .collect();
+        for (guild_id, slot) in slots {
+            let Ok(mut slot) = tokio::time::timeout(Duration::from_secs(5), slot.lock()).await
+            else {
+                warn!(%guild_id, "shutdown: guild busy, skipping");
+                continue;
+            };
+            if let Some(session) = self.take(guild_id, &mut slot) {
+                self.teardown(http, guild_id, session, End::Restart).await;
+            }
+        }
+    }
+
+    /// Abort background tasks, leave voice, and settle the message and the saved state.
+    async fn teardown(&self, http: &Http, guild_id: GuildId, mut session: Session, end: End) {
+        for task in [
+            session.poller.take(),
+            session.leave_timer.take(),
+            session.mute_timer.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            task.abort();
+        }
+        if end != End::Restart {
+            self.store.clear_playing(guild_id.get());
+        }
+        if let Err(e) = self.songbird.remove(guild_id).await {
+            debug!(%guild_id, error = %e, "songbird remove");
+        }
+        if matches!(end, End::Over | End::Restart) {
+            if let Some(id) = session.message_id.take() {
+                delete_message(http, guild_id, session.text_channel, id).await;
+            }
+        }
+    }
+
+    /// Says why the bot is leaving, in the channel where `/radio` was used.
+    /// Without permission to post there it leaves silently.
+    async fn say_goodbye(&self, http: &Http, guild_id: GuildId, session: &Session, key: Key) {
+        if !session.can_post {
+            return;
+        }
+        let text = self.line(guild_id, session.lang, key, &[]);
+        if let Err(e) = session
+            .text_channel
+            .send_message(http, CreateMessage::new().content(text))
+            .await
+        {
+            debug!(%guild_id, error = %e, "cannot post the goodbye line");
+        }
+    }
+
+    /// Play the hub stream on the guild's call, replacing any previous track.
+    async fn start_stream(
+        self: &Arc<Self>,
+        ctx: &Context,
+        guild_id: GuildId,
+        session: &mut Session,
+    ) {
+        session.attempt += 1;
+        let Some(call) = self.songbird.get(guild_id) else {
+            warn!(%guild_id, "no voice call to play on");
+            return;
+        };
+        let input = match hub::input(self.hub.subscribe()) {
+            Ok(input) => input,
+            Err(e) => {
+                warn!(%guild_id, error = %e, "cannot build the hub input");
+                return;
+            }
+        };
+        // At exactly 1.0 songbird forwards the hub's Opus frames untouched.
+        let volume = voice::volume_factor(self.store.volume(guild_id.get()));
+        let handle = call
+            .lock()
+            .await
+            .play_only(Track::from(input).volume(volume));
+        debug!(%guild_id, attempt = session.attempt, "track started");
+
+        let ended = StreamEnded {
+            player: Arc::clone(self),
+            ctx: ctx.clone(),
+            guild_id,
+            session_id: session.id,
+            attempt: session.attempt,
+        };
+        let healthy = StreamHealthy {
+            player: Arc::clone(self),
+            guild_id,
+            session_id: session.id,
+            attempt: session.attempt,
+        };
+        let results = [
+            handle.add_event(Event::Track(TrackEvent::End), ended.clone()),
+            handle.add_event(Event::Track(TrackEvent::Error), ended),
+            handle.add_event(Event::Delayed(HEALTHY_AFTER), healthy),
+        ];
+        if results.iter().any(Result::is_err) {
+            warn!(%guild_id, "could not attach track events");
+        }
+        session.track = Some(handle);
+    }
+
+    async fn on_stream_ended(
+        self: Arc<Self>,
+        ctx: Context,
+        guild_id: GuildId,
+        session_id: u64,
+        attempt: u64,
+    ) {
+        let slot_arc = self.slot(guild_id);
+        let mut slot = slot_arc.lock().await;
+        let Some(session) = slot.session.as_mut() else {
+            return;
+        };
+        if session.id != session_id || session.attempt != attempt {
+            return; // stale track (replaced, or End after Error)
+        }
+        // Invalidate this attempt so a second event for the same track is ignored.
+        session.attempt += 1;
+        session.failures += 1;
+        if session.failures >= MAX_FAILURES {
+            warn!(%guild_id, failures = session.failures, "track keeps ending, giving up");
+            if let Some(mut session) = self.take(guild_id, &mut slot) {
+                self.show_unavailable(&ctx.http, guild_id, &mut session)
+                    .await;
+                self.teardown(&ctx.http, guild_id, session, End::OverKeepMessage)
+                    .await;
+            }
+            return;
+        }
+        let delay = station::backoff(session.failures);
+        let expected = session.attempt;
+        warn!(%guild_id, failures = session.failures, retry_in = ?delay, "track ended, restarting it");
+        drop(slot);
+
+        let player = Arc::clone(&self);
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let slot_arc = player.slot(guild_id);
+            let mut slot = slot_arc.lock().await;
+            if let Some(session) = slot.session.as_mut() {
+                if session.id == session_id && session.attempt == expected {
+                    player.start_stream(&ctx, guild_id, session).await;
+                }
+            }
+        });
+    }
+
+    async fn on_stream_healthy(&self, guild_id: GuildId, session_id: u64, attempt: u64) {
+        let slot = self.slot(guild_id);
+        let mut slot = slot.lock().await;
+        if let Some(s) = slot.session.as_mut() {
+            if s.id == session_id && s.attempt == attempt && s.failures > 0 {
+                debug!(%guild_id, "stream healthy, failure count reset");
+                s.failures = 0;
+            }
+        }
+    }
+
+    async fn on_driver_lost(&self, http: &Http, guild_id: GuildId, session_id: u64) {
+        let slot = self.slot(guild_id);
+        let mut slot = slot.lock().await;
+        if slot.session.as_ref().is_some_and(|s| s.id == session_id) {
+            if let Some(session) = self.take(guild_id, &mut slot) {
+                warn!(%guild_id, "voice connection lost, cleaning up");
+                self.teardown(http, guild_id, session, End::Over).await;
+            }
+        }
+    }
+
+    /// React to a voice state change in a guild (bot moved/kicked/muted, listeners
+    /// joining/leaving). `server_muted` is the `mute` flag of the changed state.
+    pub async fn on_voice_update(
+        self: &Arc<Self>,
+        ctx: &Context,
+        guild_id: GuildId,
+        user_id: UserId,
+        new_channel: Option<ChannelId>,
+        server_muted: bool,
+    ) {
+        let slot_arc = {
+            let slots = lock_std(&self.slots);
+            match slots.get(&guild_id) {
+                Some(s) => Arc::clone(s),
+                None => return,
+            }
+        };
+        let mut slot = slot_arc.lock().await;
+        if slot.session.is_none() {
+            return;
+        }
+        if user_id == ctx.cache.current_user().id {
+            match new_channel {
+                None => {
+                    if let Some(session) = self.take(guild_id, &mut slot) {
+                        info!(%guild_id, "disconnected externally, cleaning up");
+                        self.say_goodbye(&ctx.http, guild_id, &session, Key::Kicked)
+                            .await;
+                        self.teardown(&ctx.http, guild_id, session, End::Over).await;
+                    }
+                    return;
+                }
+                Some(channel) => {
+                    if let Some(s) = slot.session.as_mut() {
+                        if s.voice_channel != channel {
+                            info!(%guild_id, %channel, "moved to another voice channel");
+                            s.voice_channel = channel;
+                            self.remember(guild_id, s);
+                        }
+                        self.evaluate_mute(guild_id, s, server_muted);
+                    }
+                }
+            }
+        }
+        if let Some(session) = slot.session.as_mut() {
+            self.evaluate_auto_leave(ctx, guild_id, session);
+        }
+    }
+
+    fn evaluate_auto_leave(
+        self: &Arc<Self>,
+        ctx: &Context,
+        guild_id: GuildId,
+        session: &mut Session,
+    ) {
+        let Some(humans) = humans_in(&ctx.cache, guild_id, session.voice_channel) else {
+            return;
+        };
+        match voice::auto_leave_action(humans, session.leave_timer.is_some()) {
+            AutoLeave::StartTimer => {
+                debug!(%guild_id, secs = self.auto_leave.as_secs(), "channel empty, auto-leave timer started");
+                let player = Arc::clone(self);
+                let ctx = ctx.clone();
+                let session_id = session.id;
+                session.leave_timer = Some(tokio::spawn(async move {
+                    tokio::time::sleep(player.auto_leave).await;
+                    player.auto_leave_fire(&ctx, guild_id, session_id).await;
+                }));
+            }
+            AutoLeave::CancelTimer => {
+                debug!(%guild_id, "listener back, auto-leave cancelled");
+                if let Some(t) = session.leave_timer.take() {
+                    t.abort();
+                }
+            }
+            AutoLeave::Nothing => {}
+        }
+    }
+
+    async fn auto_leave_fire(&self, ctx: &Context, guild_id: GuildId, session_id: u64) {
+        let slot = self.slot(guild_id);
+        let mut slot = slot.lock().await;
+        let Some(session) = slot.session.as_mut().filter(|s| s.id == session_id) else {
+            return;
+        };
+        // This task is the timer: detach its handle so teardown does not abort us mid-way.
+        drop(session.leave_timer.take());
+        if humans_in(&ctx.cache, guild_id, session.voice_channel).unwrap_or(1) > 0 {
+            return;
+        }
+        if let Some(session) = self.take(guild_id, &mut slot) {
+            info!(%guild_id, "channel empty, auto-leaving");
+            self.say_goodbye(&ctx.http, guild_id, &session, Key::AutoLeft)
+                .await;
+            self.teardown(&ctx.http, guild_id, session, End::Over).await;
+        }
+    }
+
+    /// Starts or cancels the "muted by a moderator, leave soon" timer.
+    fn evaluate_mute(self: &Arc<Self>, guild_id: GuildId, session: &mut Session, muted: bool) {
+        match voice::mute_timer_action(muted, session.mute_timer.is_some()) {
+            MuteTimer::Start => {
+                debug!(%guild_id, secs = self.muted_leave.as_secs(), "server-muted, leave timer started");
+                let player = Arc::clone(self);
+                let session_id = session.id;
+                session.mute_timer = Some(tokio::spawn(async move {
+                    tokio::time::sleep(player.muted_leave).await;
+                    player.muted_leave_fire(guild_id, session_id).await;
+                }));
+            }
+            MuteTimer::Cancel => {
+                debug!(%guild_id, "unmuted, leave timer cancelled");
+                if let Some(t) = session.mute_timer.take() {
+                    t.abort();
+                }
+            }
+            MuteTimer::Nothing => {}
+        }
+    }
+
+    async fn muted_leave_fire(&self, guild_id: GuildId, session_id: u64) {
+        let slot = self.slot(guild_id);
+        let mut slot = slot.lock().await;
+        let Some(session) = slot.session.as_mut().filter(|s| s.id == session_id) else {
+            return;
+        };
+        // This task is the timer (see `auto_leave_fire`).
+        drop(session.mute_timer.take());
+        let ctx = session.ctx.clone();
+        if !bot_server_muted(&ctx.cache, guild_id) {
+            return;
+        }
+        if let Some(session) = self.take(guild_id, &mut slot) {
+            info!(%guild_id, "server-muted for too long, leaving");
+            self.say_goodbye(&ctx.http, guild_id, &session, Key::MutedLeave)
+                .await;
+            self.teardown(&ctx.http, guild_id, session, End::Over).await;
+        }
+    }
+
+    /// `/volume`: applies to the playing track at once and is remembered for the guild.
+    pub async fn set_volume(
+        &self,
+        guild_id: GuildId,
+        caller_channel: Option<ChannelId>,
+        level: u16,
+    ) -> VolumeOutcome {
+        let slot = self.slot(guild_id);
+        let slot = slot.lock().await;
+        let outcome = match slot.session.as_ref() {
+            Some(s) if caller_channel != Some(s.voice_channel) => {
+                return VolumeOutcome::NotInChannel(s.voice_channel)
+            }
+            Some(s) => {
+                if let Some(track) = &s.track {
+                    if let Err(e) = track.set_volume(voice::volume_factor(level)) {
+                        debug!(%guild_id, error = %e, "set volume on track");
+                    }
+                }
+                VolumeOutcome::Applied
+            }
+            None => VolumeOutcome::Stored,
+        };
+        self.store.set_volume(guild_id.get(), level);
+        info!(%guild_id, level, "volume changed");
+        outcome
+    }
+
+    /// `/dedication`: checks where the caller is and the rate limits, then shows or queues.
+    pub async fn dedicate(
+        &self,
+        guild_id: GuildId,
+        author: UserId,
+        caller_channel: Option<ChannelId>,
+        dedication: Dedication,
+    ) -> DedicateOutcome {
+        let slot = self.slot(guild_id);
+        let mut slot = slot.lock().await;
+        let Some(session) = slot.session.as_mut() else {
+            return DedicateOutcome::NotPlaying;
+        };
+        if caller_channel != Some(session.voice_channel) {
+            return DedicateOutcome::NotInChannel(session.voice_channel);
+        }
+        let now = Instant::now();
+        if let Err(limit) = self.board.check(guild_id.get(), author.get(), now) {
+            return DedicateOutcome::Limited(limit);
+        }
+        if !session.dedications.has_room() {
+            return DedicateOutcome::QueueFull;
+        }
+        let public = dedication.public.clone();
+        let Some(ahead) = session.dedications.push(dedication, now) else {
+            return DedicateOutcome::QueueFull;
+        };
+        self.board
+            .accept(guild_id.get(), author.get(), &public, now, unix_now());
+        // The text is deliberately not logged.
+        info!(%guild_id, user_id = %author, ahead, "dedication accepted");
+        if ahead == 0 {
+            let http = session.ctx.http.clone();
+            self.show_message(&http, guild_id, session).await;
+            DedicateOutcome::Shown
+        } else {
+            DedicateOutcome::Queued(ahead)
+        }
+    }
+
+    /// `/dedications on|off`. Turning them off removes whatever is up or queued.
+    pub async fn set_dedications(&self, guild_id: GuildId, on: bool) {
+        self.store.set_dedications(guild_id.get(), on);
+        info!(%guild_id, on, "dedications switched");
+        if on {
+            return;
+        }
+        let slot = self.slot(guild_id);
+        let mut slot = slot.lock().await;
+        let mut removed = false;
+        if let Some(session) = slot.session.as_mut() {
+            removed = session.dedications.clear();
+            if removed {
+                let http = session.ctx.http.clone();
+                self.show_message(&http, guild_id, session).await;
+            }
+        }
+        if removed && self.board.strike(guild_id.get(), Instant::now()) {
+            info!(%guild_id, "dedications removed by admins twice: not shown publicly for a day");
+        }
+        self.board.hide_guild(guild_id.get());
+    }
+
+    /// After a restart: rejoin the channel this guild was playing in, if somebody is
+    /// still listening there. Called when the guild's data arrives from the gateway.
+    pub async fn resume_guild(self: &Arc<Self>, ctx: &Context, guild_id: GuildId) {
+        let Some(saved) = self.store.playing(guild_id.get()) else {
+            return;
+        };
+        if !lock_std(&self.resumed).insert(guild_id) {
+            return;
+        }
+        if lock_std(&self.channels).contains_key(&guild_id) {
+            return; // already playing (a gateway reconnect, not a restart)
+        }
+        let voice_channel = ChannelId::new(saved.voice_channel);
+        let text_channel = ChannelId::new(saved.text_channel);
+        let decision = {
+            let (is_voice, can_join) = join_facts(&ctx.cache, guild_id, voice_channel);
+            voice::resume_decision(
+                is_voice,
+                can_join,
+                humans_in(&ctx.cache, guild_id, voice_channel),
+            )
+        };
+        match decision {
+            Resume::Rejoin => {
+                info!(%guild_id, %voice_channel, "resuming after restart");
+                // Posting is simply attempted; without permission it plays without the message.
+                if let Err(e) = self
+                    .play(ctx, guild_id, voice_channel, text_channel, true)
+                    .await
+                {
+                    warn!(%guild_id, error = ?e, "could not resume");
+                    self.store.clear_playing(guild_id.get());
+                }
+            }
+            Resume::Forget(why) => {
+                info!(%guild_id, %voice_channel, why, "not resuming");
+                self.store.clear_playing(guild_id.get());
+            }
+        }
+    }
+
+    /// Some time after startup: sessions which could not be resumed (guild unavailable,
+    /// bot removed meanwhile) are forgotten instead of waiting forever.
+    pub fn forget_unresumed(&self) {
+        let playing = lock_std(&self.channels).clone();
+        for (guild, _) in self.store.all_playing() {
+            if !playing.contains_key(&GuildId::new(guild)) {
+                info!(
+                    guild_id = guild,
+                    "saved session was not resumed, forgetting it"
+                );
+                self.store.clear_playing(guild);
+            }
+        }
+    }
+
+    /// Post the Live message, or edit it if it already exists.
+    async fn show_message(&self, http: &Http, guild_id: GuildId, session: &mut Session) {
+        let embed = live_embed(session.lang, session.song.as_deref(), &live_line(session));
+        self.upsert_message(http, guild_id, session, embed).await;
+    }
+
+    async fn show_unavailable(&self, http: &Http, guild_id: GuildId, session: &mut Session) {
+        let embed = CreateEmbed::new()
+            .title(i18n::plain(session.lang, Key::LiveTitle))
+            .description(self.line(guild_id, session.lang, Key::Unavailable, &[]))
+            .colour(Colour::new(0xE74C3C));
+        self.upsert_message(http, guild_id, session, embed).await;
+    }
+
+    async fn upsert_message(
+        &self,
+        http: &Http,
+        guild_id: GuildId,
+        session: &mut Session,
+        embed: CreateEmbed,
+    ) {
+        if let Some(id) = session.message_id {
+            match session
+                .text_channel
+                .edit_message(http, id, EditMessage::new().embed(embed))
+                .await
+            {
+                Ok(_) => {}
+                Err(e) if is_gone(&e) => {
+                    debug!(%guild_id, "Live message gone, no longer editing");
+                    session.message_id = None;
+                    session.can_post = false;
+                    // Deleted while it showed a user's dedication: the admins removed it.
+                    if session.dedications.clear()
+                        && self.board.strike(guild_id.get(), Instant::now())
+                    {
+                        info!(%guild_id, "dedications removed by admins twice: not shown publicly for a day");
+                    }
+                }
+                Err(e) => warn!(%guild_id, error = %e, "edit Live message failed"),
+            }
+            return;
+        }
+        if !session.can_post {
+            return;
+        }
+        match session
+            .text_channel
+            .send_message(http, CreateMessage::new().embed(embed))
+            .await
+        {
+            Ok(msg) => session.message_id = Some(msg.id),
+            Err(e) => {
+                debug!(%guild_id, error = %e, "cannot post the Live message, playing without it");
+                session.can_post = false;
+            }
+        }
+    }
+}
+
+impl crate::web::Live for Player {
+    fn listeners(&self) -> usize {
+        Player::listeners(self)
+    }
+
+    /// Guilds with dedications turned off, or kept out after admin removals, are not in
+    /// the board's list to begin with.
+    fn dedications(&self) -> Option<Vec<dedication::SiteEntry>> {
+        self.board.site()
+    }
+}
+
+/// The rotating line of a session's Live message: a user's dedication, else a house joke.
+fn live_line(session: &Session) -> String {
+    match session.dedications.current() {
+        Some(d) => d.live_line(session.lang),
+        None => i18n::nth(session.lang, Key::JokeDedication, session.joke, &[]),
+    }
+}
+
+/// The Live message: the song when the station publishes one, and the dedication line.
+pub fn live_embed(lang: Lang, song: Option<&str>, line: &str) -> CreateEmbed {
+    let description = match song {
+        Some(s) => format!("{}\n{line}", i18n::nth(lang, Key::NowSong, 0, &[("s", s)])),
+        None => line.to_owned(),
+    };
+    CreateEmbed::new()
+        .title(i18n::plain(lang, Key::LiveTitle))
+        .description(description)
+        .colour(Colour::new(0xF39C12))
+        .footer(CreateEmbedFooter::new(i18n::plain(lang, Key::Footer)))
+}
+
+/// The `/now` answer.
+pub fn now_embed(lang: Lang, info: &NowInfo) -> CreateEmbed {
+    let description = match info.song.as_deref() {
+        Some(s) => i18n::nth(lang, Key::NowSong, 0, &[("s", s)]),
+        None => i18n::say(lang, Key::NowLine, &[]),
+    };
+    CreateEmbed::new()
+        .title(i18n::plain(lang, Key::LiveTitle))
+        .description(description)
+        .field(
+            i18n::plain(lang, Key::VolumeLabel),
+            format!("{}%", info.volume),
+            true,
+        )
+        .colour(Colour::new(0xF39C12))
+        .footer(CreateEmbedFooter::new(i18n::plain(lang, Key::Footer)))
+}
+
+/// 403/404 on a message means it was deleted or we lost access: stop touching it.
+fn is_gone(e: &serenity::Error) -> bool {
+    match e {
+        serenity::Error::Http(serenity::http::HttpError::UnsuccessfulRequest(r)) => {
+            matches!(r.status_code.as_u16(), 403 | 404)
+        }
+        _ => false,
+    }
+}
+
+async fn delete_message(http: &Http, guild_id: GuildId, channel: ChannelId, id: MessageId) {
+    if let Err(e) = channel.delete_message(http, id).await {
+        if !is_gone(&e) {
+            warn!(%guild_id, error = %e, "delete Live message failed");
+        }
+    }
+}
+
+/// The guild's language for shared messages (its preferred locale).
+fn guild_lang(cache: &Cache, guild_id: GuildId) -> Lang {
+    cache
+        .guild(guild_id)
+        .map_or(Lang::En, |g| Lang::from_locale(&g.preferred_locale))
+}
+
+/// Whether the bot is muted by a moderator in this guild (not self-mute).
+fn bot_server_muted(cache: &Cache, guild_id: GuildId) -> bool {
+    let bot_id = cache.current_user().id;
+    cache
+        .guild(guild_id)
+        .and_then(|g| g.voice_states.get(&bot_id).map(|v| v.mute))
+        .unwrap_or(false)
+}
+
+/// For resuming: is `channel` (still) a voice channel, and may the bot join and speak?
+/// Unknown permissions count as allowed; the join itself then decides.
+fn join_facts(cache: &Cache, guild_id: GuildId, channel: ChannelId) -> (bool, bool) {
+    let bot_id = cache.current_user().id;
+    let Some(guild) = cache.guild(guild_id) else {
+        return (false, false);
+    };
+    let Some(ch) = guild.channels.get(&channel) else {
+        return (false, false);
+    };
+    let needed = Permissions::VIEW_CHANNEL | Permissions::CONNECT | Permissions::SPEAK;
+    let can_join = guild
+        .members
+        .get(&bot_id)
+        .is_none_or(|m| guild.user_permissions_in(ch, m).contains(needed));
+    (ch.kind == ChannelType::Voice, can_join)
+}
+
+/// Non-bot listeners in `channel` according to the cache (`None` if the guild is not cached).
+fn humans_in(cache: &Cache, guild_id: GuildId, channel: ChannelId) -> Option<usize> {
+    let bot_id = cache.current_user().id;
+    let guild = cache.guild(guild_id)?;
+    let occupants: Vec<Occupant> = guild
+        .voice_states
+        .values()
+        .map(|vs| Occupant {
+            user_id: vs.user_id.get(),
+            channel_id: vs.channel_id.map(ChannelId::get),
+            is_bot: vs
+                .member
+                .as_ref()
+                .map(|m| m.user.bot)
+                .or_else(|| guild.members.get(&vs.user_id).map(|m| m.user.bot)),
+        })
+        .collect();
+    Some(voice::humans_in_channel(
+        &occupants,
+        channel.get(),
+        bot_id.get(),
+    ))
+}
+
+/// Per-session housekeeping every [`POLL_EVERY`]: one cached song lookup shared with all
+/// guilds and the website, and the rotation of the Live message's line. Edits the message
+/// only when its content changes (a few minutes apart).
+async fn poll_loop(player: Arc<Player>, ctx: Context, guild_id: GuildId, session_id: u64) {
+    let mut interval = tokio::time::interval(POLL_EVERY);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let slot_arc = player.slot(guild_id);
+    loop {
+        interval.tick().await;
+        let song = player.now_cache.get().await;
+        let mut slot = slot_arc.lock().await;
+        let Some(session) = slot.session.as_mut().filter(|s| s.id == session_id) else {
+            return;
+        };
+        let mut changed = false;
+        if let Some(song) = song.filter(|s| session.song.as_deref() != Some(s.as_str())) {
+            debug!(%guild_id, %song, "song changed");
+            session.song = Some(song);
+            changed = true;
+        }
+        let now = Instant::now();
+        if session.dedications.tick(now) {
+            // A dedication's slot ended: the next one, or back to the house jokes.
+            session.joke_since = now;
+            changed = true;
+        } else if session.dedications.current().is_none()
+            && now.saturating_duration_since(session.joke_since) >= JOKE_EVERY
+        {
+            let jokes = Key::JokeDedication.pool(session.lang).len();
+            session.joke = i18n::pick_other(jokes, Some(session.joke), i18n::random());
+            session.joke_since = now;
+            changed = true;
+        }
+        if changed {
+            player.show_message(&ctx.http, guild_id, session).await;
+        }
+    }
+}
+
+#[derive(Clone)]
+struct StreamEnded {
+    player: Arc<Player>,
+    ctx: Context,
+    guild_id: GuildId,
+    session_id: u64,
+    attempt: u64,
+}
+
+#[async_trait]
+impl VoiceEventHandler for StreamEnded {
+    async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
+        if let EventContext::Track(tracks) = ctx {
+            for (state, _) in *tracks {
+                if let songbird::tracks::PlayMode::Errored(e) = &state.playing {
+                    warn!(guild_id = %self.guild_id, error = %e, "track errored");
+                }
+            }
+        }
+        tokio::spawn(Arc::clone(&self.player).on_stream_ended(
+            self.ctx.clone(),
+            self.guild_id,
+            self.session_id,
+            self.attempt,
+        ));
+        None
+    }
+}
+
+struct StreamHealthy {
+    player: Arc<Player>,
+    guild_id: GuildId,
+    session_id: u64,
+    attempt: u64,
+}
+
+#[async_trait]
+impl VoiceEventHandler for StreamHealthy {
+    async fn act(&self, _ctx: &EventContext<'_>) -> Option<Event> {
+        let player = Arc::clone(&self.player);
+        let (g, s, a) = (self.guild_id, self.session_id, self.attempt);
+        tokio::spawn(async move { player.on_stream_healthy(g, s, a).await });
+        None
+    }
+}
+
+struct DriverLost {
+    player: Arc<Player>,
+    ctx: Context,
+    guild_id: GuildId,
+    session_id: u64,
+}
+
+#[async_trait]
+impl VoiceEventHandler for DriverLost {
+    async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
+        use songbird::events::context_data::DisconnectReason as R;
+        let EventContext::DriverDisconnect(data) = ctx else {
+            return None;
+        };
+        // User-requested leaves/moves are handled elsewhere; only react to real failures.
+        if matches!(
+            data.reason,
+            None | Some(R::Requested) | Some(R::AttemptDiscarded)
+        ) {
+            return None;
+        }
+        warn!(guild_id = %self.guild_id, kind = ?data.kind, reason = ?data.reason, "voice driver disconnected");
+        let player = Arc::clone(&self.player);
+        let ctx = self.ctx.clone();
+        let (g, s) = (self.guild_id, self.session_id);
+        tokio::spawn(async move { player.on_driver_lost(&ctx.http, g, s).await });
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_embed_shows_the_line_and_the_song_when_known() {
+        let line = "Dedicație pentru toți cei de pe canal, să vă țină norocul.";
+        let e = serde_json::to_value(live_embed(Lang::Ro, None, line)).unwrap();
+        assert_eq!(e["title"], "DaVinci FM · Live");
+        assert_eq!(e["description"], line);
+        assert_eq!(e["footer"]["text"], "/now · /stop · /volum");
+
+        let e = serde_json::to_value(live_embed(Lang::En, Some("X - Y"), "line")).unwrap();
+        assert_eq!(e["description"], "Now: X - Y\nline");
+        assert_eq!(e["footer"]["text"], "/now · /stop · /volume");
+        let e = serde_json::to_value(live_embed(Lang::Ro, Some("X - Y"), "l")).unwrap();
+        assert_eq!(e["description"], "Acum: X - Y\nl");
+    }
+
+    #[test]
+    fn now_embed_shows_the_volume() {
+        let info = NowInfo {
+            song: None,
+            volume: 135,
+        };
+        let e = serde_json::to_value(now_embed(Lang::Ro, &info)).unwrap();
+        assert_eq!(e["fields"][0]["name"], "Volum");
+        assert_eq!(e["fields"][0]["value"], "135%");
+        let shown = e["description"].as_str().unwrap();
+        assert!(Key::NowLine.pool(Lang::Ro).contains(&shown));
+
+        let info = NowInfo {
+            song: Some("A - B".into()),
+            volume: 100,
+        };
+        let e = serde_json::to_value(now_embed(Lang::En, &info)).unwrap();
+        assert_eq!(e["description"], "Now: A - B");
+        assert_eq!(e["fields"][0]["name"], "Volume");
+    }
+}
