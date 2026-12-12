@@ -22,7 +22,7 @@ Invite: <https://discord.com/oauth2/authorize?client_id=1581330677645705361&scop
 | <https://davinci-fm.mario-theodor.ro/health> | `{"status":"ok","guilds":N,"playing":M,"version":"x.y.z"}`, 200 when the gateway is ready, 503 before |
 | <https://davinci-fm.mario-theodor.ro/api/now> | `{"song":"..."}` (or `null`), current song, cached 15 s server-side for all visitors; the landing page polls it every 20 s |
 | <https://davinci-fm.mario-theodor.ro/api/stats> | `{"servers":N,"playing":M,"listeners":L}`: servers the bot is in, servers playing, non-bot members in the bot's voice channels (from the gateway cache). Cached 5 s. All `null` in `WEB_ONLY` mode, and the page hides the line |
-| <https://davinci-fm.mario-theodor.ro/api/dedications> | `[{"table":7,"from":"Mario","to":"Sorinel","line":"...","at":1765570000}]`, the last 10 user dedications, newest first (see [Dedications](#dedications)). Cached 5 s. `[]` when switched off or in `WEB_ONLY` mode |
+| <https://davinci-fm.mario-theodor.ro/api/dedications> | `[{"table":7,"from":"Mario","to":"Sorinel","line":"...","at":1765570000,"live":true}]`, the last 10 user dedications, newest first, kept across restarts (see [Dedication history](#dedication-history)). `live` is true only for one sent in this run less than 2 minutes ago: the page shows that one as "La microfon", the others in the list below it. Cached 5 s. `[]` when switched off or in `WEB_ONLY` mode |
 | <https://davinci-fm.mario-theodor.ro/logo.jpg> | Logo (`assets/logo.jpg`, also favicon and og:image), cached for a year |
 
 The bot serves these itself on `HTTP_BIND` (container port 8080, published on the host as `127.0.0.1:3015`), behind nginx/Cloudflare. `CONTACT_PLACEHOLDER` in the docs is replaced with the `CONTACT` env var. Page templates and CSS live in `src/site/` and are compiled into the binary; preview them locally with `PREVIEW_SECS=120 cargo test preview_site -- --ignored` and open <http://127.0.0.1:18080/>.
@@ -43,6 +43,12 @@ The bot serves these itself on `HTTP_BIND` (container port 8080, published on th
 Language: Romanian only. Command names and descriptions are registered in Romanian with no localizations, so every Discord client shows the same names; replies, `/ajutor`, the Live message, the status and the lines the bot posts when it leaves are Romanian whatever the user's or the server's locale. All texts live in `src/i18n.rs`.
 
 Commands are registered globally on startup with a bulk overwrite (`set_global_commands`): the registered set becomes exactly the list in `src/commands.rs`, so renamed or removed commands (the old English `/now`, `/help`, `/volume`, `/dedication`, `/dedications`) disappear. Discord can take a while to refresh clients (up to about an hour; restarting the client helps). Set `DEV_GUILD_ID` to also register them instantly on one test server, also as a bulk overwrite.
+
+The owners' command `/sterge-dedicatie` is never in the global set: it is registered only as a guild command on `OWNER_GUILD_ID` (bulk overwrite of that guild's set). Without `OWNER_GUILD_ID` it is not registered anywhere. When `DEV_GUILD_ID` and `OWNER_GUILD_ID` are the same guild, that guild gets one overwrite with both sets merged, so neither registration wipes the other.
+
+| Owner command | What it does |
+|---|---|
+| `/sterge-dedicatie care:<dedicație>` | Only for `OWNER_IDS` (anyone else gets a refusal, and the autocomplete shows them nothing). `care` autocompletes over the last 25 stored dedications not removed yet, as `#id Masa N, X pentru Y: text…` (cut to Discord's 100 characters); typing filters them. The chosen one is marked removed in the database and leaves the website list, the status queue and the status itself (at once if it is up) and its server's Live message and queue. Without a database it works on what is in memory (the website list). |
 
 Behavior:
 - Checks Connect + Speak permissions and the channel user limit before joining; stage channels are not supported yet.
@@ -69,11 +75,22 @@ The bot keeps a small JSON file (`STATE_FILE`, default `/data/state.json`, writt
 - A message equal to a house line (same normalization; letters held longer, like "văruleee", count once) is a preset dedication. Anything else is the user's own text: at most 80 characters, and only if it passes the filter in `src/moderation.rs` (word data in `src/moderation.txt`): no links, domains or social-network names (also spaced out or disguised), no `@`/`#`, no runs of 5+ digits, no invisible or control characters, no emoji or other scripts, no shouting, no repeated-character spam, and no obscene words, sexual terms, slurs or insults, Romanian and English. Words are listed as stems with their endings (Romanian inflects: `pul: a,e,ii,...`, `fut: *`) and matched after normalization: lower case, diacritics and Cyrillic/Greek/full-width look-alikes folded, leetspeak read as letters (0 o, 1 ! \| i, 3 e, 4 @ a, 5 $ s, 7 t, ph f), letters held longer counted once (puuuula), words split with separators or spaces joined back (p.u.l.a, p u l a, pi zda), the strongest stems also matched with every separator removed. An allow list keeps innocent words that contain a stem (pulover, pulbere, pulmonar, futurist, cacao, fagot, ...). A refused text gets a reply saying what to change, never echoing the word; the refusal is logged at debug level with the rule that matched, never the text.
 - Outside the server a dedication exists only as `PublicDedication`: the two display names reduced to letters, spaces and hyphens, at most 20 characters, checked by the same word filter, or "un fan"; plus the preset line or the approved own text. The public form can only hold own text that came out of the filter (`moderation::Approved`). With `DEDICATIONS_PUBLIC_TEXT=0` own text stays in its server and the public form says only "o dedicație cu mesaj personal, citit doar la masa lor".
 - Status: "Dedicație pentru B de la A: <message>" when it fits in 100 characters, else "Dedicație pentru B de la A". It goes in for 2 minutes, at once when the status is free, otherwise after the ones before it (servers taking turns, one waiting per server, the newest wins, dropped after 30 minutes unshown). A dedication withdrawn by its server (dedications turned off, Live message deleted) leaves the status at once.
-- Website: "Dedicații de la mese" shows the last 10 (in memory only), each server as "Masa N" (a salted hash of the server id, modulo 40, plus 1; never the name or id).
+- Website: "Dedicații de la mese" shows the last 10, kept across restarts (see [Dedication history](#dedication-history)), each server as "Masa N" (a salted hash of the server id, modulo 40, plus 1; never the name or id). The newest is shown as "La microfon" only while it is less than 2 minutes old and was sent in this run; otherwise all of them are in the list.
 - Admins switch dedications per server with `/dedicatie stare:on|off`. A server whose dedications were removed by its admins twice within an hour (turned off while some were showing, or the Live message deleted while it showed one) is left out of the status and the website for 24 hours.
 - Owners (`OWNER_IDS`): their `/dedicatie` skips the rate limits, the queue cap (it goes next in line), the voice channel check and the content filter (own text up to 200 characters), and is always eligible for the status and the website, strikes and the 24-hour skip notwithstanding. Still applied: hidden and control characters removed, markdown and mentions escaped (`@`, `<`), no pings (`allowed_mentions` empty on every bot message), the 100-character status fallback, the server's own `/dedicatii stare:oprite` and the env switches. Logged at debug level as "owner bypass", without the text.
 - Accepted dedications are logged at info level with the server id and the user id, never the text.
 - Global switches: `DEDICATIONS=0` (feature off), `DEDICATIONS_IN_PRESENCE=0`, `DEDICATIONS_ON_SITE=0`, `DEDICATIONS_PUBLIC_TEXT=0` (own text local only, preset lines still public).
+
+### Dedication history
+
+Accepted dedications are stored in SQLite (`DB_PATH`, default `davinci.db` next to `STATE_FILE`, so `/data/davinci.db` on the `davinci-data` volume; `rusqlite` with the bundled SQLite, WAL mode). The connection lives on one dedicated thread fed by a channel, so disk work never runs on the tokio workers. Writes are fire-and-forget; queued writes are flushed on a graceful shutdown.
+
+- Table `dedications`: `id`, `created_at` (UTC unix seconds), `guild_id`, `table_no`, `from_user_id`, `from_name`, `to_user_id`, `to_name` (display names as in the server), `text` (the preset line or the approved own text), `kind` (`preset`, `custom`, `owner`), `public` (put on the website list), `removed` (by an owner). Indexes on `created_at` and `guild_id`. A text refused by the filter is never stored: only an accepted dedication makes a row.
+- Startup: rows older than `DEDICATION_RETENTION_DAYS` (default 90) are deleted (again every 24 hours while running), then the most recent public, not removed rows of servers whose dedications are on go back on the website list (up to 10, newest first, passed through the current switches and filter again). They never go back into the status queue and are never shown as "La microfon".
+- Dedications turned off by a server's admins, or removed by them (strike), are taken off the public list in the database too, so a restart does not bring them back.
+- The bot removed from a server (guild delete event that is not an outage): all of that server's rows are deleted. On startup with a single shard, rows of servers missing from READY (removed while offline) are deleted too.
+- If the database cannot be opened (no `/data` volume, permissions), the bot logs a warning and keeps dedications in memory only, as before. It never fails to start because of it.
+- Deletion on request (privacy policy, section 7): there is no in-bot command for a hard delete; on the VPS, `sqlite3 /var/lib/docker/volumes/davinci-fm_davinci-data/_data/davinci.db "DELETE FROM dedications WHERE from_user_id = <id> OR to_user_id = <id>;"` (needs `sqlite3` on the host; check the volume path with `docker volume inspect davinci-fm_davinci-data`; WAL lets it run while the bot is up).
 
 ## Configuration
 
@@ -90,8 +107,11 @@ See [`.env.example`](.env.example).
 | `DEDICATIONS_ON_SITE` | `1` | `0` removes the dedications section from the website. |
 | `DEDICATIONS_PUBLIC_TEXT` | `1` | `0` keeps users' own dedication texts in their server (status and website show names only, preset lines stay). |
 | `WEB_ONLY` | unset | `1` serves only the website (no token, no Discord connection). |
+| `DB_PATH` | `davinci.db` next to `STATE_FILE` | SQLite dedication history (see [Dedication history](#dedication-history)). |
+| `DEDICATION_RETENTION_DAYS` | `90` | Stored dedications older than this are deleted (at startup and daily). 1 or more. |
 | `DEV_GUILD_ID` | unset | Extra instant command registration on this guild. |
 | `OWNER_IDS` | empty | Comma-separated Discord user ids of the bot owners (see [Dedications](#dedications)). Entries that are not ids are logged at startup and ignored. |
+| `OWNER_GUILD_ID` | unset | Guild where the owners' `/sterge-dedicatie` is registered (guild command only). Unset: not registered. |
 | `HTTP_BIND` | `0.0.0.0:8080` | Web server bind address. |
 | `SITE_URL` | `https://davinci-fm.mario-theodor.ro` | Used in `/ajutor` links. |
 | `CONTACT` | unset | Contact line on `/terms` and `/privacy`. |
