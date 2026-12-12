@@ -70,6 +70,7 @@ The bot keeps a small JSON file (`STATE_FILE`, default `/data/state.json`, writt
 - Status: "Dedicație pentru B de la A: <message>" when it fits in 100 characters, else "Dedicație pentru B de la A". It goes in for 2 minutes, at once when the status is free, otherwise after the ones before it (servers taking turns, one waiting per server, the newest wins, dropped after 30 minutes unshown). A dedication withdrawn by its server (dedications turned off, Live message deleted) leaves the status at once.
 - Website: "Dedicații de la mese" shows the last 10 (in memory only), each server as "Masa N" (a salted hash of the server id, modulo 40, plus 1; never the name or id).
 - Admins switch dedications per server with `/dedicatii`. A server whose dedications were removed by its admins twice within an hour (turned off while some were showing, or the Live message deleted while it showed one) is left out of the status and the website for 24 hours.
+- Owners (`OWNER_IDS`): their `/dedicatie` skips the rate limits, the queue cap (it goes next in line), the voice channel check and the content filter (own text up to 200 characters), and is always eligible for the status and the website, strikes and the 24-hour skip notwithstanding. Still applied: hidden and control characters removed, markdown and mentions escaped (`@`, `<`), no pings (`allowed_mentions` empty on every bot message), the 100-character status fallback, the server's own `/dedicatii stare:oprite` and the env switches. Logged at debug level as "owner bypass", without the text.
 - Accepted dedications are logged at info level with the server id and the user id, never the text.
 - Global switches: `DEDICATIONS=0` (feature off), `DEDICATIONS_IN_PRESENCE=0`, `DEDICATIONS_ON_SITE=0`, `DEDICATIONS_PUBLIC_TEXT=0` (own text local only, preset lines still public).
 
@@ -89,6 +90,7 @@ See [`.env.example`](.env.example).
 | `DEDICATIONS_PUBLIC_TEXT` | `1` | `0` keeps users' own dedication texts in their server (status and website show names only, preset lines stay). |
 | `WEB_ONLY` | unset | `1` serves only the website (no token, no Discord connection). |
 | `DEV_GUILD_ID` | unset | Extra instant command registration on this guild. |
+| `OWNER_IDS` | empty | Comma-separated Discord user ids of the bot owners (see [Dedications](#dedications)). Entries that are not ids are logged at startup and ignored. |
 | `HTTP_BIND` | `0.0.0.0:8080` | Web server bind address. |
 | `SITE_URL` | `https://davinci-fm.mario-theodor.ro` | Used in `/ajutor` links. |
 | `CONTACT` | unset | Contact line on `/terms` and `/privacy`. |

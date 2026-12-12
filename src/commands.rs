@@ -15,6 +15,7 @@ use tracing::{debug, warn};
 use crate::config::{Config, INVITE_URL};
 use crate::dedication::{self, Dedication, Limited, Message};
 use crate::i18n::{self, Key};
+use crate::moderation;
 use crate::player::{now_embed, DedicateOutcome, PlayError, PlayOutcome, Player, VolumeOutcome};
 use crate::voice;
 
@@ -66,7 +67,8 @@ pub fn definitions() -> Vec<CreateCommand> {
                 option(CommandOptionType::String, names::MESSAGE, Key::OptMessage)
                     .set_autocomplete(true)
                     .min_length(1)
-                    .max_length(dedication::MAX_TEXT_CHARS as u16)
+                    // Owners may write up to 200; everyone else is held to 80 by the filter.
+                    .max_length(moderation::OWNER_MAX_TEXT_CHARS as u16)
                     .required(true),
             ),
         command(names::DEDICATIONS, Key::CmdDedications)
@@ -92,7 +94,7 @@ pub async fn handle(
         names::NOW => now(ctx, cmd, player).await,
         names::HELP => help(ctx, cmd, config).await,
         names::VOLUME => volume(ctx, cmd, player).await,
-        names::DEDICATION => dedicate(ctx, cmd, player).await,
+        names::DEDICATION => dedicate(ctx, cmd, player, config).await,
         names::DEDICATIONS => dedications(ctx, cmd, player).await,
         other => {
             debug!(command = other, "unknown command");
@@ -414,6 +416,7 @@ async fn dedicate(
     ctx: &Context,
     cmd: &CommandInteraction,
     player: &Arc<Player>,
+    config: &Config,
 ) -> serenity::Result<()> {
     let Some(guild_id) = cmd.guild_id else {
         return reply(ctx, cmd, &i18n::say(Key::GuildOnly, &[])).await;
@@ -442,7 +445,14 @@ async fn dedicate(
     }
     // A preset line (typed or picked from the suggestions) or the user's own words,
     // which must pass the filter.
-    let message = match Message::classify(str_option(cmd, names::MESSAGE).unwrap_or_default()) {
+    let owner = config.is_owner(cmd.user.id.get());
+    let raw = str_option(cmd, names::MESSAGE).unwrap_or_default();
+    let classified = if owner {
+        Message::classify_owner(raw)
+    } else {
+        Message::classify(raw)
+    };
+    let message = match classified {
         Ok(message) => {
             debug!(%guild_id, preset = message.is_preset(), "dedication message accepted");
             message
@@ -462,7 +472,7 @@ async fn dedicate(
     defer(ctx, cmd).await?;
     let caller_channel = user_voice_channel(ctx, guild_id, cmd.user.id);
     let text = match player
-        .dedicate(guild_id, cmd.user.id, caller_channel, dedication)
+        .dedicate(guild_id, cmd.user.id, caller_channel, dedication, owner)
         .await
     {
         DedicateOutcome::Shown => player.line(guild_id, Key::DedicationAccepted, &[]),
@@ -627,7 +637,7 @@ mod tests {
         assert_eq!(message["type"], 3, "free string");
         assert_eq!(message["autocomplete"], true);
         assert_eq!(message["required"], true);
-        assert_eq!(message["max_length"], 80);
+        assert_eq!(message["max_length"], 200);
         assert!(message
             .get("choices")
             .is_none_or(|c| c.as_array().is_none_or(Vec::is_empty)));

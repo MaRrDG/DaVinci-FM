@@ -14,6 +14,8 @@ use crate::i18n::Key;
 
 /// Longest accepted dedication text, in characters.
 pub const MAX_TEXT_CHARS: usize = 80;
+/// Longest text a bot owner may send.
+pub const OWNER_MAX_TEXT_CHARS: usize = 200;
 
 /// Why a text was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -245,10 +247,12 @@ pub(crate) fn is_latin_letter(c: char) -> bool {
 
 const MARKDOWN: &[char] = &['\\', '*', '_', '~', '`', '|', '>', '[', ']', '(', ')'];
 
+/// Escapes markdown, and `@` and `<` so nothing can read as a mention (`@everyone`,
+/// `<@id>`, `<@&role>`, `<#channel>`).
 pub(crate) fn escape_markdown(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 8);
     for c in text.chars() {
-        if MARKDOWN.contains(&c) {
+        if MARKDOWN.contains(&c) || c == '@' || c == '<' {
             out.push('\\');
         }
         out.push(c);
@@ -449,6 +453,19 @@ impl Approved {
     /// Markdown-escaped, for Discord messages.
     pub fn markdown(&self) -> String {
         escape_markdown(&self.0)
+    }
+
+    /// A bot owner's text (`OWNER_IDS`): no content filter, only what keeps it technically
+    /// safe. Hidden and control characters are removed, whitespace collapsed, at most
+    /// [`OWNER_MAX_TEXT_CHARS`]; markdown and mentions are escaped on display
+    /// ([`Self::markdown`]) and the status falls back to its template when too long.
+    pub fn owner(raw: &str) -> Result<Self, Refused> {
+        let kept: String = raw.chars().filter(|c| !is_hidden(*c)).collect();
+        let text = kept.split_whitespace().collect::<Vec<_>>().join(" ");
+        if text.is_empty() || text.chars().count() > OWNER_MAX_TEXT_CHARS {
+            return Err(refuse(Reject::Length, "owner length"));
+        }
+        Ok(Self(text))
     }
 }
 

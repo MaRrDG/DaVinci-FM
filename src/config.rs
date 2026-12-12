@@ -1,5 +1,6 @@
 //! Configuration from environment variables.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -35,6 +36,10 @@ pub struct Config {
     pub state_file: PathBuf,
     /// `DEDICATIONS`, `DEDICATIONS_IN_PRESENCE`, `DEDICATIONS_ON_SITE` (all on by default).
     pub dedications: Switches,
+    /// `OWNER_IDS`: Discord user ids whose dedications skip limits and the content filter.
+    pub owner_ids: HashSet<u64>,
+    /// `OWNER_IDS` entries which are not user ids (ignored; logged at startup).
+    pub owner_ids_invalid: Vec<String>,
 }
 
 // Never print the token.
@@ -53,6 +58,7 @@ impl fmt::Debug for Config {
             .field("muted_leave", &self.muted_leave)
             .field("state_file", &self.state_file)
             .field("dedications", &self.dedications)
+            .field("owner_ids", &self.owner_ids.len())
             .finish()
     }
 }
@@ -140,6 +146,7 @@ impl Config {
             site: switch("DEDICATIONS_ON_SITE"),
             public_text: switch("DEDICATIONS_PUBLIC_TEXT"),
         };
+        let (owner_ids, owner_ids_invalid) = parse_ids(non_empty("OWNER_IDS").as_deref());
         let site_url = non_empty("SITE_URL")
             .unwrap_or_else(|| DEFAULT_SITE_URL.to_owned())
             .trim_end_matches('/')
@@ -160,8 +167,34 @@ impl Config {
                 non_empty("STATE_FILE").unwrap_or_else(|| DEFAULT_STATE_FILE.to_owned()),
             ),
             dedications,
+            owner_ids,
+            owner_ids_invalid,
         })
     }
+
+    pub fn is_owner(&self, user_id: u64) -> bool {
+        self.owner_ids.contains(&user_id)
+    }
+}
+
+/// A comma-separated list of Discord ids: the valid ones, and the entries which are not.
+fn parse_ids(list: Option<&str>) -> (HashSet<u64>, Vec<String>) {
+    let mut ids = HashSet::new();
+    let mut invalid = Vec::new();
+    for entry in list
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+    {
+        match entry.parse::<u64>() {
+            Ok(id) if id >= 1_000_000 => {
+                ids.insert(id);
+            }
+            _ => invalid.push(entry.to_owned()),
+        }
+    }
+    (ids, invalid)
 }
 
 #[cfg(test)]
@@ -262,6 +295,26 @@ mod tests {
         assert_eq!(c.site_url, "https://x.example");
         assert_eq!(c.max_active_guilds, 50);
         assert_eq!(c.contact.as_deref(), Some("a@b.c"));
+    }
+
+    #[test]
+    fn owner_ids() {
+        let c = cfg(&[("DISCORD_TOKEN", "t")]).unwrap();
+        assert!(c.owner_ids.is_empty() && c.owner_ids_invalid.is_empty());
+        let c = cfg(&[
+            ("DISCORD_TOKEN", "t"),
+            (
+                "OWNER_IDS",
+                " 123456789012345678, abc ,,987654321098765432 , 5, -1",
+            ),
+        ])
+        .unwrap();
+        assert!(c.is_owner(123_456_789_012_345_678) && c.is_owner(987_654_321_098_765_432));
+        assert!(!c.is_owner(5) && !c.is_owner(1));
+        assert_eq!(c.owner_ids.len(), 2);
+        assert_eq!(c.owner_ids_invalid, ["abc", "5", "-1"]);
+        // Ids are not printed with the config.
+        assert!(!format!("{c:?}").contains("123456789012345678"));
     }
 
     #[test]

@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serenity::all::{
-    Cache, ChannelId, ChannelType, Colour, Context, CreateEmbed, CreateEmbedFooter, CreateMessage,
-    EditMessage, GuildId, Http, MessageId, Permissions, UserId,
+    Cache, ChannelId, ChannelType, Colour, Context, CreateAllowedMentions, CreateEmbed,
+    CreateEmbedFooter, CreateMessage, EditMessage, GuildId, Http, MessageId, Permissions, UserId,
 };
 use serenity::async_trait;
 use songbird::driver::Bitrate;
@@ -535,7 +535,12 @@ impl Player {
         let text = self.line(guild_id, key, &[]);
         if let Err(e) = session
             .text_channel
-            .send_message(http, CreateMessage::new().content(text))
+            .send_message(
+                http,
+                CreateMessage::new()
+                    .content(text)
+                    .allowed_mentions(CreateAllowedMentions::new()),
+            )
             .await
         {
             debug!(%guild_id, error = %e, "cannot post the goodbye line");
@@ -836,28 +841,39 @@ impl Player {
         author: UserId,
         caller_channel: Option<ChannelId>,
         dedication: Dedication,
+        owner: bool,
     ) -> DedicateOutcome {
         let slot = self.slot(guild_id);
         let mut slot = slot.lock().await;
         let Some(session) = slot.session.as_mut() else {
             return DedicateOutcome::NotPlaying;
         };
-        if caller_channel != Some(session.voice_channel) {
+        let now = Instant::now();
+        // Owners (`OWNER_IDS`) skip the channel check, the limits and the queue cap,
+        // and go next in line.
+        if !owner && caller_channel != Some(session.voice_channel) {
             return DedicateOutcome::NotInChannel(session.voice_channel);
         }
-        let now = Instant::now();
-        if let Err(limit) = self.board.check(guild_id.get(), author.get(), now) {
+        if let Err(limit) = self.board.admit(guild_id.get(), author.get(), now, owner) {
             return DedicateOutcome::Limited(limit);
         }
-        if !session.dedications.has_room() {
-            return DedicateOutcome::QueueFull;
-        }
-        let public = dedication.public.clone();
-        let Some(ahead) = session.dedications.push(dedication, now) else {
-            return DedicateOutcome::QueueFull;
+        let ahead = if owner {
+            debug!(%guild_id, user_id = %author, "owner bypass");
+            session.dedications.push_priority(dedication.clone(), now)
+        } else {
+            match session.dedications.push(dedication.clone(), now) {
+                Some(ahead) => ahead,
+                None => return DedicateOutcome::QueueFull,
+            }
         };
-        self.board
-            .accept(guild_id.get(), author.get(), &public, now, unix_now());
+        self.board.accept_as(
+            guild_id.get(),
+            author.get(),
+            &dedication.public,
+            now,
+            unix_now(),
+            owner,
+        );
         // The text is deliberately not logged.
         info!(%guild_id, user_id = %author, ahead, "dedication accepted");
         if ahead == 0 {
@@ -972,7 +988,13 @@ impl Player {
         if let Some(id) = session.message_id {
             match session
                 .text_channel
-                .edit_message(http, id, EditMessage::new().embed(embed))
+                .edit_message(
+                    http,
+                    id,
+                    EditMessage::new()
+                        .embed(embed)
+                        .allowed_mentions(CreateAllowedMentions::new()),
+                )
                 .await
             {
                 Ok(_) => {}
@@ -996,7 +1018,12 @@ impl Player {
         }
         match session
             .text_channel
-            .send_message(http, CreateMessage::new().embed(embed))
+            .send_message(
+                http,
+                CreateMessage::new()
+                    .embed(embed)
+                    .allowed_mentions(CreateAllowedMentions::new()),
+            )
             .await
         {
             Ok(msg) => session.message_id = Some(msg.id),

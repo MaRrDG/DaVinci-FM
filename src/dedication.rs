@@ -16,7 +16,6 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::i18n::{self, Key, Preset};
-pub use crate::moderation::MAX_TEXT_CHARS;
 use crate::moderation::{self, Approved, Refused};
 
 /// Discord shows at most this much of the bot's status here; longer gets the template.
@@ -122,6 +121,15 @@ impl Message {
         match matching_preset(raw) {
             Some(p) => Ok(Self::Preset(p)),
             None => moderation::approve(raw).map(Self::Own),
+        }
+    }
+
+    /// [`Self::classify`] for a bot owner (`OWNER_IDS`): own text skips the content
+    /// filter ([`Approved::owner`]).
+    pub fn classify_owner(raw: &str) -> Result<Self, Refused> {
+        match matching_preset(raw) {
+            Some(p) => Ok(Self::Preset(p)),
+            None => Approved::owner(raw).map(Self::Own),
         }
     }
 
@@ -314,6 +322,7 @@ impl Queue {
         self.showing.as_ref().map(|(d, _)| d)
     }
 
+    #[cfg(test)]
     pub fn has_room(&self) -> bool {
         self.showing.is_none() || self.waiting.len() < QUEUE_MAX
     }
@@ -329,6 +338,17 @@ impl Queue {
             Some(self.waiting.len())
         } else {
             None
+        }
+    }
+
+    /// Adds a dedication ahead of those waiting, whatever the queue holds (owners).
+    pub fn push_priority(&mut self, dedication: Dedication, now: Instant) -> usize {
+        if self.showing.is_none() {
+            self.showing = Some((dedication, now));
+            0
+        } else {
+            self.waiting.push_front(dedication);
+            1
         }
     }
 
@@ -407,6 +427,8 @@ impl Default for Switches {
 
 struct Pending {
     guild: u64,
+    /// Sent by an owner: goes first.
+    owner: bool,
     dedication: PublicDedication,
     at: Instant,
 }
@@ -452,6 +474,15 @@ impl Board {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Whether `user` may send a dedication in `guild` now; owners (`OWNER_IDS`) always may.
+    pub fn admit(&self, guild: u64, user: u64, now: Instant, owner: bool) -> Result<(), Limited> {
+        if owner {
+            Ok(())
+        } else {
+            self.check(guild, user, now)
+        }
+    }
+
     /// Whether `user` may send a dedication in `guild` now.
     pub fn check(&self, guild: u64, user: u64, now: Instant) -> Result<(), Limited> {
         let inner = self.lock();
@@ -473,7 +504,8 @@ impl Board {
         Ok(())
     }
 
-    /// Records an accepted dedication and offers it to the presence and the website.
+    /// [`Self::accept_as`] for a regular user.
+    #[cfg(test)]
     pub fn accept(
         &self,
         guild: u64,
@@ -482,7 +514,33 @@ impl Board {
         now: Instant,
         unix: u64,
     ) {
+        self.accept_as(guild, user, dedication, now, unix, false);
+    }
+
+    /// Records an accepted dedication and offers it to the presence and the website.
+    /// An owner's (`OWNER_IDS`) does not count toward the limits, is not held back by
+    /// the 24-hour skip and goes first in the presence queue. The switches still apply.
+    pub fn accept_as(
+        &self,
+        guild: u64,
+        user: u64,
+        dedication: &PublicDedication,
+        now: Instant,
+        unix: u64,
+        owner: bool,
+    ) {
         let mut inner = self.lock();
+        if !owner {
+            self.count(&mut inner, guild, user, now);
+            if inner.skipped_until.get(&guild).is_some_and(|t| now < *t) {
+                return;
+            }
+        }
+        self.publish(&mut inner, guild, dedication, now, unix, owner);
+    }
+
+    /// Rate-limit bookkeeping for an accepted dedication.
+    fn count(&self, inner: &mut Inner, guild: u64, user: u64, now: Instant) {
         inner.users.insert(user, now);
         inner
             .users
@@ -495,19 +553,31 @@ impl Board {
         {
             times.pop_front();
         }
-        if inner.skipped_until.get(&guild).is_some_and(|t| now < *t) {
-            return;
-        }
+    }
+
+    /// Offers a dedication to the presence and the website, as the switches allow.
+    fn publish(
+        &self,
+        inner: &mut Inner,
+        guild: u64,
+        dedication: &PublicDedication,
+        now: Instant,
+        unix: u64,
+        owner: bool,
+    ) {
         let dedication = if self.switches.public_text {
             Cow::Borrowed(dedication)
         } else {
             dedication.without_text()
         };
         if self.switches.presence {
-            // One pending dedication per guild: the newest wins.
-            inner.pending.retain(|p| p.guild != guild);
+            // One pending dedication per guild (and one per guild from owners): the newest wins.
+            inner
+                .pending
+                .retain(|p| p.guild != guild || p.owner != owner);
             inner.pending.push_back(Pending {
                 guild,
+                owner,
                 dedication: dedication.clone().into_owned(),
                 at: now,
             });
@@ -568,7 +638,7 @@ impl Board {
             .retain(|p| now.saturating_duration_since(p.at) < PRESENCE_STALE);
         let pick = (0..inner.pending.len()).min_by_key(|i| {
             let p = &inner.pending[*i];
-            (inner.shown.get(&p.guild).copied(), p.at)
+            (!p.owner, inner.shown.get(&p.guild).copied(), p.at)
         })?;
         let pending = inner.pending.remove(pick)?;
         inner.shown.insert(pending.guild, now);
@@ -1090,5 +1160,89 @@ mod tests {
         for p in i18n::PRESETS {
             assert_eq!(moderation::bad_word(p.text()), None, "{}", p.text());
         }
+    }
+    #[test]
+    fn owners_skip_limits_and_the_filter_but_not_the_switches() {
+        let t0 = Instant::now();
+        let board = Board::new(Switches::default());
+        let owner = 7;
+        let p = |from: &str| PublicDedication::new(from, "Sorinel", PublicLine::Personal);
+        // Back to back, far past the per-user and per-guild limits.
+        for i in 0..(GUILD_MAX as u64 + 3) {
+            let now = t0 + Duration::from_secs(i);
+            assert_eq!(board.admit(1, owner, now, true), Ok(()));
+            board.accept_as(1, owner, &p("Sef"), now, i, true);
+        }
+        // A regular user is still limited, and owners did not use up the guild's quota.
+        assert_eq!(board.admit(1, 100, t0, false), Ok(()));
+        board.accept_as(1, 100, &p("Ion"), t0, 0, false);
+        assert!(matches!(
+            board.admit(1, 100, t0 + Duration::from_secs(30), false),
+            Err(Limited::User(_))
+        ));
+        // The owner's goes first in the presence, before an older regular one.
+        assert_eq!(
+            board.take_for_presence(t0).unwrap().presence_text(),
+            "Dedicație pentru Sorinel de la Sef"
+        );
+        // A struck guild is skipped for everyone but owners.
+        let board = Board::new(Switches::default());
+        board.strike(3, t0);
+        assert!(board.strike(3, t0));
+        board.accept_as(3, 100, &p("Ion"), t0, 1, false);
+        assert!(board.site().unwrap().is_empty());
+        board.accept_as(3, owner, &p("Sef"), t0, 2, true);
+        assert_eq!(board.site().unwrap()[0].from, "Sef");
+        // The switches still apply to owners.
+        let off = Board::new(Switches {
+            presence: false,
+            site: false,
+            ..Switches::default()
+        });
+        off.accept_as(1, owner, &p("Sef"), t0, 1, true);
+        assert_eq!(off.take_for_presence(t0), None);
+        assert_eq!(off.site(), None);
+        // Owner text: no content filter, still kept technically safe.
+        let rude = "sa o ai in ciorba, pizda ma-sii de dusman, BRAVO!!!!";
+        assert!(Message::classify(rude).is_err());
+        let d = Dedication::new("Sef", "Ion", Message::classify_owner(rude).unwrap());
+        assert!(d.live_line().contains("pizda"));
+        let d = Dedication::new(
+            "Sef",
+            "Ion",
+            Message::classify_owner("salut @everyone <@123> **gros**\u{200B}").unwrap(),
+        );
+        assert_eq!(
+            d.live_line(),
+            r"Dedicație de la Sef pentru Ion: „salut \@everyone \<\@123\> \*\*gros\*\*”"
+        );
+        assert!(Message::classify_owner(&"a".repeat(200)).is_ok());
+        assert!(Message::classify_owner(&"a".repeat(201)).is_err());
+        // Long owner text: the status falls back to the template.
+        let long = "x ".repeat(90);
+        let d = Dedication::new("Sef", "Ion", Message::classify_owner(&long).unwrap());
+        assert_eq!(d.public.presence_text(), "Dedicație pentru Ion de la Sef");
+        // Presets stay presets.
+        assert_eq!(
+            Message::classify_owner(preset().text()),
+            Ok(Message::Preset(preset()))
+        );
+    }
+
+    #[test]
+    fn owner_dedications_go_next_in_the_live_queue() {
+        let t0 = Instant::now();
+        let mut q = Queue::default();
+        for i in 0..=QUEUE_MAX {
+            q.push(sample(i), t0);
+        }
+        assert!(!q.has_room());
+        assert_eq!(
+            q.push_priority(sample(9), t0),
+            1,
+            "past the cap, next in line"
+        );
+        assert!(q.tick(t0 + SLOT));
+        assert_eq!(q.current(), Some(&sample(9)));
     }
 }

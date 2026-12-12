@@ -26,7 +26,7 @@ use std::time::Duration;
 use serenity::all::{ActivityData, GatewayIntents, ShardManager};
 use serenity::Client;
 use songbird::{SerenityInit, Songbird};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 use crate::config::Config;
@@ -119,8 +119,12 @@ async fn run(config: Arc<Config>) -> ExitCode {
         opus_bitrate = config.opus.bitrate,
         opus_complexity = config.opus.complexity,
         max_active_guilds = config.max_active_guilds,
+        owners = config.owner_ids.len(),
         "starting DaVinci FM"
     );
+    for entry in &config.owner_ids_invalid {
+        warn!(entry = %entry, "OWNER_IDS entry is not a user id, ignored");
+    }
 
     let http_client = match player::http_client() {
         Ok(c) => c,
