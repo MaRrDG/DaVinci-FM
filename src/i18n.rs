@@ -37,6 +37,9 @@ keys! {
     // Command registration.
     CmdRadio, CmdStop, CmdNow, CmdHelp, CmdVolume, OptLevel,
     CmdDedication, OptFor, OptMessage, OptState, StateOn, StateOff,
+    CmdRemoveDedication, OptWhich,
+    // Owners: removing a dedication.
+    RemoveNotOwner, RemoveInvalid, RemoveDone, RemoveNotFound,
     // User dedications.
     UserDedication, UserDedicationText, PresenceDedication, PresenceDedicationText,
     SitePersonal, Fan,
@@ -254,6 +257,13 @@ impl Key {
             OptState => &["on sau off: pornește sau oprește dedicațiile pe server (doar adminii)"],
             StateOn => &["on"],
             StateOff => &["off"],
+            CmdRemoveDedication => &["Doar proprietarii botului: scoate o dedicație de pe site și din status"],
+            OptWhich => &["Dedicația de scos, aleasă din listă (#număr)"],
+
+            RemoveNotOwner => &["Comanda e rezervată proprietarilor botului."],
+            RemoveInvalid => &["Alege dedicația din listă: numărul ei, de forma #123."],
+            RemoveDone => &["Dedicația #{n} a fost scoasă de pe site, din status și din Live."],
+            RemoveNotFound => &["Nu găsesc dedicația #{n}, sau a fost scoasă deja."],
 
             UserDedication => &["Dedicație de la {a} pentru {t}: {m}"],
             UserDedicationText => &["Dedicație de la {a} pentru {t}: „{x}”"],
@@ -690,6 +700,8 @@ mod tests {
             Key::OptFor,
             Key::OptMessage,
             Key::OptState,
+            Key::CmdRemoveDedication,
+            Key::OptWhich,
         ] {
             let n = plain(key).chars().count();
             assert!((1..=100).contains(&n), "{key:?}: {n} chars");

@@ -42,6 +42,9 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
     "fmt",
     "ansi",
 ] }
+# Dedication history (src/db.rs). "bundled" compiles SQLite in: nothing needed at runtime.
+# 0.40: the newest compatible with rust-version 1.85 when added (cargo add is MSRV-aware).
+rusqlite = { version = "0.40.2", features = ["bundled"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

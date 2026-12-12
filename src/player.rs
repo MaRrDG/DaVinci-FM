@@ -22,7 +22,8 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use crate::config::Config;
-use crate::dedication::{self, Board, Dedication, Limited};
+use crate::db::Db;
+use crate::dedication::{self, Board, Dedication, Limited, Sent};
 use crate::hub::{self, Hub, HubEvent};
 use crate::i18n::{self, Key};
 use crate::nowplaying::NowCache;
@@ -141,6 +142,8 @@ pub struct Player {
     now_cache: Arc<NowCache>,
     store: Arc<Store>,
     board: Arc<Board>,
+    /// Dedication history (disabled when the database could not be opened).
+    db: Arc<Db>,
     stats: Arc<Stats>,
     auto_leave: Duration,
     muted_leave: Duration,
@@ -169,12 +172,15 @@ fn unix_now() -> u64 {
 }
 
 impl Player {
+    // One shared handle per subsystem; a builder would add nothing.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         songbird: Arc<Songbird>,
         hub: Arc<Hub>,
         now_cache: Arc<NowCache>,
         store: Arc<Store>,
         board: Arc<Board>,
+        db: Arc<Db>,
         stats: Arc<Stats>,
         config: &Config,
     ) -> Self {
@@ -184,6 +190,7 @@ impl Player {
             now_cache,
             store,
             board,
+            db,
             stats,
             auto_leave: config.auto_leave,
             muted_leave: config.muted_leave,
@@ -210,6 +217,10 @@ impl Player {
 
     pub fn store(&self) -> &Arc<Store> {
         &self.store
+    }
+
+    pub fn db(&self) -> &Arc<Db> {
+        &self.db
     }
 
     /// Reacts to hub notifications for as long as the hub lives.
@@ -480,6 +491,7 @@ impl Player {
         lock_std(&self.last_lines).retain(|(g, _), _| *g != guild_id);
         self.store.remove_guild(guild_id.get());
         self.board.hide_guild(guild_id.get());
+        self.db.delete_guild(guild_id.get());
     }
 
     /// Leave everywhere and delete Live messages (graceful shutdown). The sessions stay
@@ -839,6 +851,7 @@ impl Player {
         &self,
         guild_id: GuildId,
         author: UserId,
+        target: UserId,
         caller_channel: Option<ChannelId>,
         dedication: Dedication,
         owner: bool,
@@ -857,6 +870,11 @@ impl Player {
         if let Err(limit) = self.board.admit(guild_id.get(), author.get(), now, owner) {
             return DedicateOutcome::Limited(limit);
         }
+        if !owner && !session.dedications.has_room() {
+            return DedicateOutcome::QueueFull;
+        }
+        let id = self.db.next_id();
+        let dedication = dedication.with_id(id);
         let ahead = if owner {
             debug!(%guild_id, user_id = %author, "owner bypass");
             session.dedications.push_priority(dedication.clone(), now)
@@ -866,16 +884,18 @@ impl Player {
                 None => return DedicateOutcome::QueueFull,
             }
         };
-        self.board.accept_as(
-            guild_id.get(),
-            author.get(),
-            &dedication.public,
-            now,
-            unix_now(),
+        let sent = Sent {
+            guild: guild_id.get(),
+            from: author.get(),
+            to: target.get(),
+            unix: unix_now(),
             owner,
-        );
+        };
+        let public = self.board.accept_as(sent, id, &dedication.public, now);
+        // Only accepted dedications are stored; a refused text never reaches this point.
+        self.db.insert(dedication.record(sent, public));
         // The text is deliberately not logged.
-        info!(%guild_id, user_id = %author, ahead, "dedication accepted");
+        info!(%guild_id, user_id = %author, id, ahead, "dedication accepted");
         if ahead == 0 {
             let http = session.ctx.http.clone();
             self.show_message(&http, guild_id, session).await;
@@ -917,6 +937,39 @@ impl Player {
             info!(%guild_id, "dedications removed by admins twice: not shown publicly for a day");
         }
         self.board.hide_guild(guild_id.get());
+        // Not back on the website after a restart either.
+        self.db.unpublish_guild(guild_id.get());
+    }
+
+    /// An owner removed dedication `id` (`/sterge-dedicatie`): off the website and the
+    /// status at once, and out of its guild's Live message and queue. `guild` is where
+    /// it was sent, when known; otherwise every playing guild is looked at. Returns
+    /// whether it was found anywhere in memory.
+    pub async fn remove_dedication(&self, id: i64, guild: Option<u64>) -> bool {
+        let board_guild = self.board.remove(id);
+        let found = board_guild.is_some();
+        let slots: Vec<(GuildId, Arc<Mutex<Slot>>)> = match guild.or(board_guild) {
+            Some(g) => vec![(GuildId::new(g), self.slot(GuildId::new(g)))],
+            None => lock_std(&self.slots)
+                .iter()
+                .map(|(g, s)| (*g, Arc::clone(s)))
+                .collect(),
+        };
+        for (guild_id, slot) in slots {
+            let mut slot = slot.lock().await;
+            let Some(session) = slot.session.as_mut() else {
+                continue;
+            };
+            if let Some(on_screen) = session.dedications.remove(id, Instant::now()) {
+                if on_screen {
+                    session.joke_since = Instant::now();
+                    let http = session.ctx.http.clone();
+                    self.show_message(&http, guild_id, session).await;
+                }
+                return true;
+            }
+        }
+        found
     }
 
     /// After a restart: rejoin the channel this guild was playing in, if somebody is
@@ -1014,10 +1067,11 @@ impl Player {
                     session.message_id = None;
                     session.can_post = false;
                     // Deleted while it showed a user's dedication: the admins removed it.
-                    if session.dedications.clear()
-                        && self.board.strike(guild_id.get(), Instant::now())
-                    {
-                        info!(%guild_id, "dedications removed by admins twice: not shown publicly for a day");
+                    if session.dedications.clear() {
+                        self.db.unpublish_guild(guild_id.get());
+                        if self.board.strike(guild_id.get(), Instant::now()) {
+                            info!(%guild_id, "dedications removed by admins twice: not shown publicly for a day");
+                        }
                     }
                 }
                 Err(e) => warn!(%guild_id, error = %e, "edit Live message failed"),

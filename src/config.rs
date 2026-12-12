@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::dedication::Switches;
@@ -14,6 +14,9 @@ pub const DEFAULT_HTTP_BIND: &str = "0.0.0.0:8080";
 pub const DEFAULT_AUTO_LEAVE_SECS: u64 = 90;
 pub const DEFAULT_MUTED_LEAVE_SECS: u64 = 120;
 pub const DEFAULT_STATE_FILE: &str = "/data/state.json";
+/// File name of the dedication database, next to the state file unless `DB_PATH` is set.
+pub const DEFAULT_DB_FILE: &str = "davinci.db";
+pub const DEFAULT_RETENTION_DAYS: u64 = 90;
 pub const INVITE_URL: &str = "https://discord.com/oauth2/authorize?client_id=1581330677645705361&scope=bot+applications.commands&permissions=3230720";
 
 #[derive(Clone)]
@@ -40,6 +43,12 @@ pub struct Config {
     pub owner_ids: HashSet<u64>,
     /// `OWNER_IDS` entries which are not user ids (ignored; logged at startup).
     pub owner_ids_invalid: Vec<String>,
+    /// `DB_PATH`: the dedication database (default `davinci.db` next to the state file).
+    pub db_path: PathBuf,
+    /// `DEDICATION_RETENTION_DAYS`: stored dedications older than this are deleted.
+    pub retention_days: u64,
+    /// `OWNER_GUILD_ID`: the guild where the owners' commands are registered.
+    pub owner_guild_id: Option<u64>,
 }
 
 // Never print the token.
@@ -59,6 +68,9 @@ impl fmt::Debug for Config {
             .field("state_file", &self.state_file)
             .field("dedications", &self.dedications)
             .field("owner_ids", &self.owner_ids.len())
+            .field("db_path", &self.db_path)
+            .field("retention_days", &self.retention_days)
+            .field("owner_guild_id", &self.owner_guild_id)
             .finish()
     }
 }
@@ -93,14 +105,26 @@ impl Config {
             })?,
             None => DEFAULT_AUTO_LEAVE_SECS,
         };
-        let dev_guild_id = match non_empty("DEV_GUILD_ID") {
-            Some(v) => Some(
-                v.parse::<u64>()
-                    .ok()
-                    .filter(|id| *id != 0)
-                    .ok_or_else(|| format!("DEV_GUILD_ID must be a guild id, got {v:?}"))?,
-            ),
-            None => None,
+        let guild_id = |key: &str| match non_empty(key) {
+            Some(v) => v
+                .parse::<u64>()
+                .ok()
+                .filter(|id| *id != 0)
+                .map(Some)
+                .ok_or_else(|| format!("{key} must be a guild id, got {v:?}")),
+            None => Ok(None),
+        };
+        let dev_guild_id = guild_id("DEV_GUILD_ID")?;
+        let owner_guild_id = guild_id("OWNER_GUILD_ID")?;
+        let retention_days = match non_empty("DEDICATION_RETENTION_DAYS") {
+            Some(v) => v
+                .parse::<u64>()
+                .ok()
+                .filter(|d| (1..=36_500).contains(d))
+                .ok_or_else(|| {
+                    format!("DEDICATION_RETENTION_DAYS must be a number of days from 1, got {v:?}")
+                })?,
+            None => DEFAULT_RETENTION_DAYS,
         };
         let max_active_guilds = match non_empty("MAX_ACTIVE_GUILDS") {
             Some(v) => v
@@ -147,6 +171,8 @@ impl Config {
             public_text: switch("DEDICATIONS_PUBLIC_TEXT"),
         };
         let (owner_ids, owner_ids_invalid) = parse_ids(non_empty("OWNER_IDS").as_deref());
+        let state_file =
+            PathBuf::from(non_empty("STATE_FILE").unwrap_or_else(|| DEFAULT_STATE_FILE.to_owned()));
         let site_url = non_empty("SITE_URL")
             .unwrap_or_else(|| DEFAULT_SITE_URL.to_owned())
             .trim_end_matches('/')
@@ -163,18 +189,28 @@ impl Config {
             web_only,
             opus,
             muted_leave: Duration::from_secs(muted_leave_secs),
-            state_file: PathBuf::from(
-                non_empty("STATE_FILE").unwrap_or_else(|| DEFAULT_STATE_FILE.to_owned()),
-            ),
+            db_path: non_empty("DB_PATH")
+                .map_or_else(|| default_db_path(&state_file), PathBuf::from),
+            state_file,
             dedications,
             owner_ids,
             owner_ids_invalid,
+            retention_days,
+            owner_guild_id,
         })
     }
 
     pub fn is_owner(&self, user_id: u64) -> bool {
         self.owner_ids.contains(&user_id)
     }
+}
+
+/// `davinci.db` in the state file's directory.
+fn default_db_path(state_file: &Path) -> PathBuf {
+    state_file.parent().map_or_else(
+        || PathBuf::from(DEFAULT_DB_FILE),
+        |dir| dir.join(DEFAULT_DB_FILE),
+    )
 }
 
 /// A comma-separated list of Discord ids: the valid ones, and the entries which are not.
@@ -315,6 +351,33 @@ mod tests {
         assert_eq!(c.owner_ids_invalid, ["abc", "5", "-1"]);
         // Ids are not printed with the config.
         assert!(!format!("{c:?}").contains("123456789012345678"));
+    }
+
+    #[test]
+    fn database_retention_and_owner_guild() {
+        let c = cfg(&[("DISCORD_TOKEN", "t")]).unwrap();
+        assert_eq!(c.db_path, PathBuf::from("/data/davinci.db"));
+        assert_eq!(c.retention_days, 90);
+        assert_eq!(c.owner_guild_id, None);
+        // Next to the state file by default.
+        let c = cfg(&[("DISCORD_TOKEN", "t"), ("STATE_FILE", "/srv/x/state.json")]).unwrap();
+        assert_eq!(c.db_path, PathBuf::from("/srv/x/davinci.db"));
+        let c = cfg(&[("DISCORD_TOKEN", "t"), ("STATE_FILE", "state.json")]).unwrap();
+        assert_eq!(c.db_path, PathBuf::from("davinci.db"));
+        let c = cfg(&[
+            ("DISCORD_TOKEN", "t"),
+            ("DB_PATH", "/tmp/d.db"),
+            ("DEDICATION_RETENTION_DAYS", "30"),
+            ("OWNER_GUILD_ID", "123456789012345678"),
+        ])
+        .unwrap();
+        assert_eq!(c.db_path, PathBuf::from("/tmp/d.db"));
+        assert_eq!(c.retention_days, 30);
+        assert_eq!(c.owner_guild_id, Some(123_456_789_012_345_678));
+        for bad in ["0", "-1", "x"] {
+            assert!(cfg(&[("DISCORD_TOKEN", "t"), ("DEDICATION_RETENTION_DAYS", bad)]).is_err());
+        }
+        assert!(cfg(&[("DISCORD_TOKEN", "t"), ("OWNER_GUILD_ID", "abc")]).is_err());
     }
 
     #[test]

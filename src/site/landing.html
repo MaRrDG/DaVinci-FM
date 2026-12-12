@@ -79,20 +79,26 @@ function ago(at){var s=Math.max(0,Math.floor(Date.now()/1000)-at),m=Math.floor(s
 if(m<1)return "chiar acum";if(m<60)return m===1?"acum un minut":"acum "+nr(m,"min","min");
 if(h<24)return h===1?"acum o oră":"acum "+nr(h,"oră","ore");return d===1?"acum o zi":"acum "+nr(d,"zi","zile")}
 var song=document.getElementById("song"),crowd=document.getElementById("crowd"),mic=document.getElementById("mic"),caiet=document.getElementById("caiet"),last=null;
+/* "La microfon" only for the one the server marks live (sent under 2 minutes ago, never one
+   kept from before a restart); the others go in the notebook below. */
 function mese(list){
-if(!Array.isArray(list)||!list.length)return;
-var d=list[0],key=d.at+"|"+d.table+"|"+d.from+"|"+d.to;
+if(!Array.isArray(list))return;
+var d=list[0],on=!!d&&d.live===true,key=on?d.at+"|"+d.table+"|"+d.from+"|"+d.to:(list.length?"liber":"gol");
 if(key!==last){
+if(on){
 var box=el("div","mic-on"+(last===null?"":" mic-new"));
 var bar=el("div","mic-bar");var tag=el("span","mic-tag");tag.appendChild(el("i"));tag.appendChild(document.createTextNode("La microfon"));
 bar.appendChild(tag);bar.appendChild(el("span","mic-masa","Masa "+d.table));box.appendChild(bar);
 var p=el("p","mic-text");p.appendChild(el("span","mic-who","De la Masa "+d.table+", de la "+d.from+" pentru "+d.to+": "));p.appendChild(document.createTextNode(d.line));
-box.appendChild(p);mic.replaceChildren(box);last=key}
+box.appendChild(p);mic.replaceChildren(box)}
+else mic.replaceChildren(el("p","mic-empty",list.length?"Acum nu se citește nicio dedicație. Mai jos, ce s-a cerut la mese.":"Nicio dedicație încă. Lăutarul își acordă vioara."));
+last=key}
 caiet.replaceChildren();
-list.slice(1,10).forEach(function(e){var li=el("li");li.appendChild(el("span","masa","Masa "+e.table));
+var rest=list.slice(on?1:0,10);
+rest.forEach(function(e){var li=el("li");li.appendChild(el("span","masa","Masa "+e.table));
 var t=el("span","rand");t.appendChild(el("b",null,e.from+" pentru "+e.to));t.appendChild(document.createTextNode(": "+e.line));li.appendChild(t);
 li.appendChild(el("span","cand",ago(e.at)));caiet.appendChild(li)});
-caiet.hidden=list.length<2}
+caiet.hidden=!rest.length}
 function tick(){
 get("/api/now",function(j){song.textContent=j.song||"Manele non-stop · LIVE"});
 get("/api/stats",function(j){if(typeof j.playing!=="number"||typeof j.listeners!=="number"){crowd.hidden=true;return}

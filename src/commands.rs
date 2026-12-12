@@ -10,10 +10,11 @@ use serenity::all::{
     CreateEmbed, CreateEmbedFooter, CreateInteractionResponse, CreateInteractionResponseMessage,
     EditInteractionResponse, GuildChannel, GuildId, InteractionContext, Permissions, UserId,
 };
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::config::{Config, INVITE_URL};
-use crate::dedication::{self, Dedication, Limited, Message};
+use crate::db::Row;
+use crate::dedication::{self, Dedication, Limited, Message, SiteEntry};
 use crate::i18n::{self, Key};
 use crate::moderation;
 use crate::player::{now_embed, DedicateOutcome, PlayError, PlayOutcome, Player, VolumeOutcome};
@@ -34,7 +35,15 @@ pub mod names {
     /// Values of the `stare` choices.
     pub const ON: &str = "on";
     pub const OFF: &str = "off";
+    /// Owners only, registered on `OWNER_GUILD_ID` alone.
+    pub const REMOVE: &str = "sterge-dedicatie";
+    pub const WHICH: &str = "care";
 }
+
+/// Stored dedications offered to `/sterge-dedicatie care:` (Discord takes 25 at most).
+pub const REMOVE_CHOICES: usize = 25;
+/// Discord's limit on an autocomplete choice's name.
+const CHOICE_MAX_CHARS: usize = 100;
 
 fn command(name: &str, description: Key) -> CreateCommand {
     CreateCommand::new(name)
@@ -77,6 +86,34 @@ pub fn definitions() -> Vec<CreateCommand> {
     ]
 }
 
+/// The owners' commands. Registered only as guild commands on `OWNER_GUILD_ID`, never
+/// in the global set.
+pub fn owner_definitions() -> Vec<CreateCommand> {
+    vec![command(names::REMOVE, Key::CmdRemoveDedication).add_option(
+        option(CommandOptionType::String, names::WHICH, Key::OptWhich)
+            .set_autocomplete(true)
+            .required(true),
+    )]
+}
+
+/// The guild command sets to register, each as one bulk overwrite: the full set on
+/// `DEV_GUILD_ID`, the owners' commands on `OWNER_GUILD_ID`, both together when they are
+/// the same guild (two overwrites of one guild would wipe each other). No owner guild:
+/// the owners' commands are registered nowhere.
+pub fn guild_command_sets(dev: Option<u64>, owner: Option<u64>) -> Vec<(u64, Vec<CreateCommand>)> {
+    let mut sets: Vec<(u64, Vec<CreateCommand>)> = Vec::new();
+    if let Some(dev) = dev {
+        sets.push((dev, definitions()));
+    }
+    if let Some(owner) = owner {
+        match sets.iter_mut().find(|(g, _)| *g == owner) {
+            Some((_, cmds)) => cmds.extend(owner_definitions()),
+            None => sets.push((owner, owner_definitions())),
+        }
+    }
+    sets
+}
+
 pub async fn handle(
     ctx: &Context,
     cmd: &CommandInteraction,
@@ -90,6 +127,7 @@ pub async fn handle(
         names::HELP => help(ctx, cmd, config).await,
         names::VOLUME => volume(ctx, cmd, player).await,
         names::DEDICATION => dedicate(ctx, cmd, player, config).await,
+        names::REMOVE => remove(ctx, cmd, player, config).await,
         other => {
             debug!(command = other, "unknown command");
             Ok(())
@@ -111,18 +149,140 @@ pub fn autocomplete_choices(command: &str, option: &str, typed: &str) -> Vec<Aut
         .collect()
 }
 
-/// Autocomplete requests: answered at once from memory (Discord allows 3 s).
-pub async fn autocomplete(ctx: &Context, cmd: &CommandInteraction) {
+/// Autocomplete requests: answered at once from memory, or for the owners' removal
+/// from the database thread (Discord allows 3 s).
+pub async fn autocomplete(
+    ctx: &Context,
+    cmd: &CommandInteraction,
+    player: &Arc<Player>,
+    config: &Config,
+) {
     let Some(focused) = cmd.data.autocomplete() else {
         return;
     };
-    let choices = autocomplete_choices(&cmd.data.name, focused.name, focused.value);
+    let choices = if cmd.data.name == names::REMOVE {
+        // Nothing stored is shown to anyone but the owners.
+        if removal_allowed(config, cmd.user.id.get()).is_err() {
+            Vec::new()
+        } else {
+            let candidates: Vec<Candidate> = match player.db().latest(REMOVE_CHOICES).await {
+                Some(rows) => rows.iter().map(Candidate::from_row).collect(),
+                // No database: what the website shows.
+                None => player
+                    .board()
+                    .site()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(Candidate::from_site)
+                    .collect(),
+            };
+            removal_choices(&candidates, focused.value)
+        }
+    } else {
+        autocomplete_choices(&cmd.data.name, focused.name, focused.value)
+    };
     let response = CreateInteractionResponse::Autocomplete(
         CreateAutocompleteResponse::new().set_choices(choices),
     );
     if let Err(e) = cmd.create_response(&ctx.http, response).await {
         debug!(guild_id = ?cmd.guild_id, error = %e, "autocomplete answer failed");
     }
+}
+
+/// One dedication an owner may remove, as the autocomplete shows it.
+pub struct Candidate {
+    pub id: i64,
+    pub table: u64,
+    pub from: String,
+    pub to: String,
+    pub text: Option<String>,
+}
+
+impl Candidate {
+    pub fn from_row(row: &Row) -> Self {
+        Self {
+            id: row.id,
+            table: row.table_no,
+            from: row.from_name.clone(),
+            to: row.to_name.clone(),
+            text: row.text.clone(),
+        }
+    }
+
+    pub fn from_site(entry: &SiteEntry) -> Self {
+        Self {
+            id: entry.id,
+            table: entry.table,
+            from: entry.from.clone(),
+            to: entry.to.clone(),
+            text: Some(entry.line.clone()),
+        }
+    }
+
+    /// "#id Masa N, X pentru Y: text…", one line, at most 100 characters.
+    pub fn label(&self) -> String {
+        let clean = |s: &str| {
+            s.split_whitespace()
+                .map(|w| {
+                    w.chars()
+                        .filter(|c| !moderation::is_hidden(*c))
+                        .collect::<String>()
+                })
+                .filter(|w| !w.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let mut label = format!(
+            "#{} Masa {}, {} pentru {}",
+            self.id,
+            self.table,
+            clean(&self.from),
+            clean(&self.to)
+        );
+        if let Some(text) = &self.text {
+            label.push_str(": ");
+            label.push_str(&clean(text));
+        }
+        if label.chars().count() > CHOICE_MAX_CHARS {
+            label = label.chars().take(CHOICE_MAX_CHARS - 1).collect::<String>();
+            label = label.trim_end().to_owned();
+            label.push('…');
+        }
+        label
+    }
+}
+
+/// Only the bot owners (`OWNER_IDS`) may remove dedications.
+pub fn removal_allowed(config: &Config, user: u64) -> Result<(), Key> {
+    if config.is_owner(user) {
+        Ok(())
+    } else {
+        Err(Key::RemoveNotOwner)
+    }
+}
+
+/// The autocomplete answer for `/sterge-dedicatie care:`: the candidates whose label
+/// contains what was typed (case-insensitive), at most 25; the value is the id.
+pub fn removal_choices(candidates: &[Candidate], typed: &str) -> Vec<AutocompleteChoice> {
+    let wanted = typed.trim().to_lowercase();
+    candidates
+        .iter()
+        .map(|c| (c.id, c.label()))
+        .filter(|(_, label)| label.to_lowercase().contains(&wanted))
+        .take(REMOVE_CHOICES)
+        .map(|(id, label)| AutocompleteChoice::new(label, id.to_string()))
+        .collect()
+}
+
+/// The id in `care:` ("123", "#123", or a whole label picked from the list).
+pub fn parse_removal(value: &str) -> Option<i64> {
+    let digits: String = value
+        .trim()
+        .trim_start_matches('#')
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok().filter(|id| *id > 0)
 }
 
 async fn reply(ctx: &Context, cmd: &CommandInteraction, text: &str) -> serenity::Result<()> {
@@ -483,7 +643,14 @@ async fn dedicate(
     defer(ctx, cmd).await?;
     let caller_channel = user_voice_channel(ctx, guild_id, cmd.user.id);
     let text = match player
-        .dedicate(guild_id, cmd.user.id, caller_channel, dedication, owner)
+        .dedicate(
+            guild_id,
+            cmd.user.id,
+            target_user.id,
+            caller_channel,
+            dedication,
+            owner,
+        )
         .await
     {
         DedicateOutcome::Shown => player.line(guild_id, Key::DedicationAccepted, &[]),
@@ -531,6 +698,36 @@ async fn dedications(
         Key::DedicationsTurnedOff
     };
     edit(ctx, cmd, &i18n::say(key, &[])).await
+}
+
+/// `/sterge-dedicatie care:<id>` (owners): the stored row is marked removed, and the
+/// dedication leaves the website, the status and its guild's Live message at once.
+async fn remove(
+    ctx: &Context,
+    cmd: &CommandInteraction,
+    player: &Arc<Player>,
+    config: &Config,
+) -> serenity::Result<()> {
+    if let Err(key) = removal_allowed(config, cmd.user.id.get()) {
+        debug!(user_id = %cmd.user.id, "dedication removal refused: not an owner");
+        return reply(ctx, cmd, &i18n::say(key, &[])).await;
+    }
+    let Some(id) = str_option(cmd, names::WHICH).and_then(parse_removal) else {
+        return reply(ctx, cmd, &i18n::say(Key::RemoveInvalid, &[])).await;
+    };
+    defer(ctx, cmd).await?;
+    // `None`: no database; `Some(None)`: no such row or removed already.
+    let stored = player.db().remove(id).await;
+    let guild = stored.flatten();
+    let in_memory = player.remove_dedication(id, guild).await;
+    let n = id.to_string();
+    let key = if guild.is_some() || in_memory {
+        info!(id, guild_id = ?guild, user_id = %cmd.user.id, "dedication removed by an owner");
+        Key::RemoveDone
+    } else {
+        Key::RemoveNotFound
+    };
+    edit(ctx, cmd, &i18n::say(key, &[("n", &n)])).await
 }
 
 /// `/ajutor`: the commands as the "Meniu VIP" price list, like the website.
@@ -744,6 +941,149 @@ mod tests {
                 !t.to_lowercase().contains("tequila"),
                 "station named in {t:.80}"
             );
+        }
+    }
+
+    fn command_names(cmds: &[CreateCommand]) -> Vec<String> {
+        serde_json::to_value(cmds)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn owner_command_only_on_the_owner_guild() {
+        let global = command_names(&definitions());
+        assert!(!global.contains(&names::REMOVE.to_owned()), "never global");
+        // OWNER_GUILD_ID unset: registered nowhere.
+        assert!(guild_command_sets(None, None).is_empty());
+        let sets = guild_command_sets(Some(5), None);
+        assert_eq!(sets.len(), 1);
+        assert_eq!((sets[0].0, command_names(&sets[0].1)), (5, global.clone()));
+        // Its own guild: only the owners' command there.
+        let sets = guild_command_sets(Some(5), Some(6));
+        let sets: Vec<(u64, Vec<String>)> =
+            sets.iter().map(|(g, c)| (*g, command_names(c))).collect();
+        assert_eq!(
+            sets,
+            [(5, global.clone()), (6, vec![names::REMOVE.to_owned()])]
+        );
+        assert_eq!(
+            command_names(&guild_command_sets(None, Some(6))[0].1),
+            [names::REMOVE]
+        );
+        // Same guild as DEV_GUILD_ID: one merged overwrite, neither wipes the other.
+        let sets = guild_command_sets(Some(7), Some(7));
+        assert_eq!(sets.len(), 1);
+        let mut merged = global;
+        merged.push(names::REMOVE.to_owned());
+        assert_eq!((sets[0].0, command_names(&sets[0].1)), (7, merged));
+
+        let json = serde_json::to_value(owner_definitions()).unwrap();
+        let cmd = &json[0];
+        assert_eq!(cmd["name"], "sterge-dedicatie");
+        assert!(cmd["description"].as_str().unwrap().chars().count() <= 100);
+        let care = &cmd["options"][0];
+        assert_eq!(
+            (
+                &care["name"],
+                &care["type"],
+                &care["required"],
+                &care["autocomplete"]
+            ),
+            (&"care".into(), &3.into(), &true.into(), &true.into())
+        );
+    }
+
+    #[test]
+    fn removal_is_for_owners_only() {
+        let config = Config::from_lookup(|k| match k {
+            "DISCORD_TOKEN" => Some("t".to_owned()),
+            "OWNER_IDS" => Some("123456789012345678".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(removal_allowed(&config, 123_456_789_012_345_678), Ok(()));
+        assert_eq!(
+            removal_allowed(&config, 999_999_999_999_999_999),
+            Err(Key::RemoveNotOwner)
+        );
+        assert_eq!(
+            removal_allowed(&cfg(), 123_456_789_012_345_678),
+            Err(Key::RemoveNotOwner)
+        );
+        assert_eq!(
+            i18n::plain(Key::RemoveNotOwner),
+            "Comanda e rezervată proprietarilor botului."
+        );
+    }
+
+    #[test]
+    fn removal_choices_fit_discord() {
+        let candidates = [
+            Candidate {
+                id: 12,
+                table: 7,
+                from: "Mario".into(),
+                to: "Sorinel".into(),
+                text: Some("ne vedem diseara".into()),
+            },
+            Candidate {
+                id: 13,
+                table: 40,
+                from: "Un\nNume\u{200B} Lung".into(),
+                to: "Ion".into(),
+                text: Some("x ".repeat(120)),
+            },
+            Candidate {
+                id: 14,
+                table: 1,
+                from: "A".into(),
+                to: "B".into(),
+                text: None,
+            },
+        ];
+        assert_eq!(
+            candidates[0].label(),
+            "#12 Masa 7, Mario pentru Sorinel: ne vedem diseara"
+        );
+        let long = candidates[1].label();
+        assert!(long.chars().count() <= 100);
+        assert!(long.starts_with("#13 Masa 40, Un Nume Lung pentru Ion: x x"));
+        assert!(long.ends_with('…'));
+        assert_eq!(candidates[2].label(), "#14 Masa 1, A pentru B");
+        let json = serde_json::to_value(removal_choices(&candidates, "")).unwrap();
+        assert_eq!(json.as_array().unwrap().len(), 3);
+        assert_eq!(json[0]["value"], "12");
+        for c in json.as_array().unwrap() {
+            let n = c["name"].as_str().unwrap().chars().count();
+            assert!((1..=100).contains(&n));
+        }
+        let json = serde_json::to_value(removal_choices(&candidates, "SORINEL")).unwrap();
+        assert_eq!(json.as_array().unwrap().len(), 1);
+        assert_eq!(
+            serde_json::to_value(removal_choices(&candidates, "#14")).unwrap()[0]["value"],
+            "14"
+        );
+        let many: Vec<Candidate> = (1..=40)
+            .map(|id| Candidate {
+                id,
+                table: 1,
+                from: "A".into(),
+                to: "B".into(),
+                text: None,
+            })
+            .collect();
+        assert_eq!(removal_choices(&many, "").len(), REMOVE_CHOICES);
+
+        assert_eq!(parse_removal("12"), Some(12));
+        assert_eq!(parse_removal(" #12 "), Some(12));
+        assert_eq!(parse_removal("#12 Masa 7, Mario pentru Sorinel"), Some(12));
+        for bad in ["", "#", "abc", "0", "-3"] {
+            assert_eq!(parse_removal(bad), None, "{bad:?}");
         }
     }
 

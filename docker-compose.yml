@@ -9,6 +9,7 @@ services:
       - "127.0.0.1:3015:8080"
     volumes:
       # state.json: which servers were playing (resumed after a restart) and their volume.
+      # davinci.db (+ -wal/-shm): dedication history, deleted after DEDICATION_RETENTION_DAYS.
       - davinci-data:/data
     mem_limit: 512m
     # Time to leave voice channels and delete the Live messages on SIGTERM.

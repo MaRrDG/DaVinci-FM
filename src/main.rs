@@ -3,6 +3,7 @@
 mod bench;
 mod commands;
 mod config;
+mod db;
 mod dedication;
 mod handler;
 mod hub;
@@ -30,6 +31,7 @@ use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 use crate::config::Config;
+use crate::db::Db;
 use crate::dedication::Board;
 use crate::handler::Handler;
 use crate::i18n::PresenceKind;
@@ -151,12 +153,26 @@ async fn run(config: Arc<Config>) -> ExitCode {
         Store::open(&config.state_file)
     });
     let board = Arc::new(Board::new(config.dedications));
+    // Dedication history (SQLite on its own thread). Never fatal: without it the bot
+    // keeps dedications in memory only. The website alone has nothing to store.
+    let db = Arc::new(if config.web_only {
+        Db::disabled()
+    } else {
+        Db::open(&config.db_path).await
+    });
+    restore_dedications(&db, &board, &store, config.retention_days).await;
+    tokio::spawn(purge_daily(
+        db.clone(),
+        board.clone(),
+        config.retention_days,
+    ));
     let player = Arc::new(Player::new(
         songbird.clone(),
         hub,
         now_cache.clone(),
         store,
         board.clone(),
+        db,
         stats.clone(),
         &config,
     ));
@@ -224,6 +240,13 @@ async fn run(config: Arc<Config>) -> ExitCode {
         {
             error!("shutdown cleanup timed out");
         }
+        // Dedications accepted a moment ago are on disk before the process exits.
+        if tokio::time::timeout(Duration::from_secs(5), player.db().flush())
+            .await
+            .is_err()
+        {
+            warn!("database flush timed out");
+        }
         shard_manager.shutdown_all().await;
     });
 
@@ -235,6 +258,50 @@ async fn run(config: Arc<Config>) -> ExitCode {
         Err(e) => {
             error!(error = %e, "Discord client stopped with an error");
             ExitCode::FAILURE
+        }
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Rows past `DEDICATION_RETENTION_DAYS` scanned for when restoring the website list:
+/// some may be skipped (guild switched off, text refused by today's filter).
+const RESTORE_SCAN: usize = 5 * dedication::SITE_MAX;
+
+/// At startup: deletes rows past the retention, then puts the most recent public ones
+/// back on the website list (not in the status, never as "La microfon").
+async fn restore_dedications(db: &Db, board: &Board, store: &Store, retention_days: u64) {
+    if !db.is_enabled() {
+        return;
+    }
+    let cutoff = db::cutoff(unix_now(), retention_days);
+    if let Some(n) = db.purge(cutoff).await {
+        info!(deleted = n, retention_days, "old dedications deleted");
+    }
+    if let Some(rows) = db.recent_public(RESTORE_SCAN).await {
+        let restored = board.restore(rows, |g| store.dedications(g));
+        info!(restored, "website dedications restored");
+    }
+}
+
+/// Retention while running: once a day, stored rows and website entries older than
+/// `DEDICATION_RETENTION_DAYS` go.
+async fn purge_daily(db: Arc<Db>, board: Arc<Board>, retention_days: u64) {
+    let mut every = tokio::time::interval_at(
+        tokio::time::Instant::now() + db::PURGE_EVERY,
+        db::PURGE_EVERY,
+    );
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        every.tick().await;
+        let cutoff = db::cutoff(unix_now(), retention_days);
+        board.purge_before(u64::try_from(cutoff).unwrap_or(0));
+        if let Some(n) = db.purge(cutoff).await {
+            info!(deleted = n, retention_days, "old dedications deleted");
         }
     }
 }

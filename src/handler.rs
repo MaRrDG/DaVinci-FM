@@ -49,14 +49,15 @@ impl Handler {
                 self.commands_registered.store(false, Ordering::SeqCst);
             }
         }
-        if let Some(id) = self.config.dev_guild_id {
+        // The full set on DEV_GUILD_ID, the owners' commands on OWNER_GUILD_ID only (one
+        // overwrite per guild, merged when both are the same guild).
+        for (id, set) in
+            commands::guild_command_sets(self.config.dev_guild_id, self.config.owner_guild_id)
+        {
             let guild_id = GuildId::new(id);
-            match guild_id
-                .set_commands(&ctx.http, commands::definitions())
-                .await
-            {
-                Ok(cmds) => info!(%guild_id, count = cmds.len(), "dev guild commands registered"),
-                Err(e) => warn!(%guild_id, error = %e, "dev guild command registration failed"),
+            match guild_id.set_commands(&ctx.http, set).await {
+                Ok(cmds) => info!(%guild_id, count = cmds.len(), "guild commands registered"),
+                Err(e) => warn!(%guild_id, error = %e, "guild command registration failed"),
             }
         }
     }
@@ -79,6 +80,9 @@ impl Handler {
                     self.player.store().remove_guild(guild);
                 }
             }
+            // Their stored dedications go too.
+            self.player.board().retain_guilds(|g| present.contains(&g));
+            self.player.db().delete_guilds_except(present);
         }
         // Saved sessions are resumed guild by guild in `guild_create`, when the cache has
         // that guild's voice states. Whatever has not come back by then is dropped.
@@ -132,7 +136,9 @@ impl EventHandler for Handler {
             Interaction::Command(cmd) => {
                 commands::handle(&ctx, &cmd, &self.player, &self.config).await;
             }
-            Interaction::Autocomplete(cmd) => commands::autocomplete(&ctx, &cmd).await,
+            Interaction::Autocomplete(cmd) => {
+                commands::autocomplete(&ctx, &cmd, &self.player, &self.config).await;
+            }
             _ => {}
         }
     }

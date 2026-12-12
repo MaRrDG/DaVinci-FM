@@ -15,6 +15,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::db::{Kind, Row};
 use crate::i18n::{self, Key, Preset};
 use crate::moderation::{self, Approved, Refused};
 
@@ -43,8 +44,10 @@ pub const STRIKE_WINDOW: Duration = Duration::from_secs(3600);
 pub const SKIP_FOR: Duration = Duration::from_secs(24 * 3600);
 /// A dedication not shown in the presence within this time is dropped.
 const PRESENCE_STALE: Duration = Duration::from_secs(1800);
-/// Dedications kept for the website (memory only).
+/// Dedications on the website (restored from the database at startup).
 pub const SITE_MAX: usize = 10;
+/// Longest display name kept in the database (Discord's are at most 32).
+const MAX_STORED_NAME_CHARS: usize = 100;
 /// "Tables" on the website: a guild is shown as "Masa N", never by name or id.
 pub const TABLES: u64 = 40;
 
@@ -273,6 +276,27 @@ pub struct Dedication {
     from: String,
     to: String,
     message: Message,
+    /// The display names as given, for the database.
+    from_display: String,
+    to_display: String,
+    /// Its id once accepted (0 before).
+    id: i64,
+}
+
+fn stored_name(display: &str) -> String {
+    display.chars().take(MAX_STORED_NAME_CHARS).collect()
+}
+
+/// Where, when and between whom a dedication was sent.
+#[derive(Clone, Copy, Debug)]
+pub struct Sent {
+    pub guild: u64,
+    pub from: u64,
+    pub to: u64,
+    /// Unix seconds.
+    pub unix: u64,
+    /// Sent by a bot owner (`OWNER_IDS`).
+    pub owner: bool,
 }
 
 impl Dedication {
@@ -282,6 +306,41 @@ impl Dedication {
             from: guild_name(from_display).unwrap_or_default(),
             to: guild_name(to_display).unwrap_or_default(),
             message,
+            from_display: stored_name(from_display),
+            to_display: stored_name(to_display),
+            id: 0,
+        }
+    }
+
+    /// The same dedication under its id.
+    #[must_use]
+    pub fn with_id(mut self, id: i64) -> Self {
+        self.id = id;
+        self
+    }
+
+    /// The database row for this accepted dedication. Only a [`Message`] can be stored,
+    /// and only an approved text (or a bot owner's) makes one, so a text refused by the
+    /// filter never gets here.
+    pub fn record(&self, sent: Sent, public: bool) -> Row {
+        let (kind, text) = match &self.message {
+            Message::Preset(p) => (Kind::Preset, p.text()),
+            Message::Own(t) if sent.owner => (Kind::Owner, t.plain()),
+            Message::Own(t) => (Kind::Custom, t.plain()),
+        };
+        Row {
+            id: self.id,
+            created_at: i64::try_from(sent.unix).unwrap_or(i64::MAX),
+            guild_id: sent.guild,
+            table_no: table_number(sent.guild),
+            from_user_id: sent.from,
+            from_name: self.from_display.clone(),
+            to_user_id: sent.to,
+            to_name: self.to_display.clone(),
+            text: Some(text.to_owned()),
+            kind,
+            public,
+            removed: false,
         }
     }
 
@@ -322,7 +381,6 @@ impl Queue {
         self.showing.as_ref().map(|(d, _)| d)
     }
 
-    #[cfg(test)]
     pub fn has_room(&self) -> bool {
         self.showing.is_none() || self.waiting.len() < QUEUE_MAX
     }
@@ -363,6 +421,18 @@ impl Queue {
         }
     }
 
+    /// Drops the dedication with this id. `None` if it is not here; `Some(true)` when it
+    /// was the one on screen (the next one, if any, takes the screen from `now`).
+    pub fn remove(&mut self, id: i64, now: Instant) -> Option<bool> {
+        if self.showing.as_ref().is_some_and(|(d, _)| d.id == id) {
+            self.showing = self.waiting.pop_front().map(|d| (d, now));
+            return Some(true);
+        }
+        let at = self.waiting.iter().position(|d| d.id == id)?;
+        self.waiting.remove(at);
+        Some(false)
+    }
+
     /// Drops everything; `true` if there was anything.
     pub fn clear(&mut self) -> bool {
         let had = self.showing.is_some() || !self.waiting.is_empty();
@@ -383,6 +453,8 @@ pub enum Limited {
 /// One line of the website's "Dedicații de la mese".
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SiteEntry {
+    /// Database id (never shown).
+    pub id: i64,
     guild: u64,
     pub table: u64,
     pub from: String,
@@ -390,6 +462,45 @@ pub struct SiteEntry {
     pub line: String,
     /// Unix seconds.
     pub at: u64,
+    /// Loaded from the database at startup, not sent in this run.
+    pub restored: bool,
+}
+
+impl SiteEntry {
+    fn new(id: i64, guild: u64, dedication: &PublicDedication, at: u64, restored: bool) -> Self {
+        Self {
+            id,
+            guild,
+            table: table_number(guild),
+            from: dedication.from.show().to_owned(),
+            to: dedication.to.show().to_owned(),
+            line: dedication.line.text().to_owned(),
+            at,
+            restored,
+        }
+    }
+
+    /// Whether the website may show it as "La microfon": sent in this run, less than one
+    /// Live slot ([`SLOT`]) ago. A restored entry never is, however recent.
+    pub fn on_mic(&self, now: u64) -> bool {
+        !self.restored && now.saturating_sub(self.at) < SLOT.as_secs()
+    }
+}
+
+/// The public line of a stored dedication, through the same gates as when it was sent:
+/// a preset line, else own text approved again by the filter (an owner's: only kept
+/// technically safe). `None` when the filter refuses it now.
+fn stored_line(kind: Kind, text: Option<&str>) -> Option<PublicLine> {
+    let Some(text) = text else {
+        return Some(PublicLine::Personal);
+    };
+    match kind {
+        Kind::Preset => matching_preset(text)
+            .map(PublicLine::Preset)
+            .or_else(|| moderation::approve(text).ok().map(PublicLine::Text)),
+        Kind::Custom => moderation::approve(text).ok().map(PublicLine::Text),
+        Kind::Owner => Approved::owner(text).ok().map(PublicLine::Text),
+    }
 }
 
 /// The table number a guild gets on the website: stable, and not reversible to the id.
@@ -426,6 +537,7 @@ impl Default for Switches {
 }
 
 struct Pending {
+    id: i64,
     guild: u64,
     /// Sent by an owner: goes first.
     owner: bool,
@@ -442,14 +554,15 @@ struct Inner {
     pending: VecDeque<Pending>,
     shown: HashMap<u64, Instant>,
     recent: VecDeque<SiteEntry>,
-    /// The guild whose dedication is in the presence now.
-    on_air: Option<u64>,
+    /// The guild and id of the dedication in the presence now.
+    on_air: Option<(u64, i64)>,
     /// That dedication was withdrawn by its guild and must leave the presence.
     pulled: bool,
 }
 
 /// Bot-wide dedication bookkeeping: rate limits, admin-removal strikes, the presence
-/// queue and the website list. Memory only.
+/// queue and the website list. In memory; the website list is restored from the
+/// database at startup ([`Self::restore`]).
 pub struct Board {
     switches: Switches,
     inner: Mutex<Inner>,
@@ -504,7 +617,7 @@ impl Board {
         Ok(())
     }
 
-    /// [`Self::accept_as`] for a regular user.
+    /// [`Self::accept_as`] for a regular user, under a fresh id (returned).
     #[cfg(test)]
     pub fn accept(
         &self,
@@ -513,30 +626,43 @@ impl Board {
         dedication: &PublicDedication,
         now: Instant,
         unix: u64,
-    ) {
-        self.accept_as(guild, user, dedication, now, unix, false);
+    ) -> i64 {
+        static NEXT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let sent = Sent {
+            guild,
+            from: user,
+            to: 0,
+            unix,
+            owner: false,
+        };
+        self.accept_as(sent, id, dedication, now);
+        id
     }
 
     /// Records an accepted dedication and offers it to the presence and the website.
     /// An owner's (`OWNER_IDS`) does not count toward the limits, is not held back by
     /// the 24-hour skip and goes first in the presence queue. The switches still apply.
+    /// Returns whether it went on the website's list.
     pub fn accept_as(
         &self,
-        guild: u64,
-        user: u64,
+        sent: Sent,
+        id: i64,
         dedication: &PublicDedication,
         now: Instant,
-        unix: u64,
-        owner: bool,
-    ) {
+    ) -> bool {
         let mut inner = self.lock();
-        if !owner {
-            self.count(&mut inner, guild, user, now);
-            if inner.skipped_until.get(&guild).is_some_and(|t| now < *t) {
-                return;
+        if !sent.owner {
+            self.count(&mut inner, sent.guild, sent.from, now);
+            if inner
+                .skipped_until
+                .get(&sent.guild)
+                .is_some_and(|t| now < *t)
+            {
+                return false;
             }
         }
-        self.publish(&mut inner, guild, dedication, now, unix, owner);
+        self.publish(&mut inner, sent, id, dedication, now)
     }
 
     /// Rate-limit bookkeeping for an accepted dedication.
@@ -556,15 +682,16 @@ impl Board {
     }
 
     /// Offers a dedication to the presence and the website, as the switches allow.
+    /// Returns whether it went on the website's list.
     fn publish(
         &self,
         inner: &mut Inner,
-        guild: u64,
+        sent: Sent,
+        id: i64,
         dedication: &PublicDedication,
         now: Instant,
-        unix: u64,
-        owner: bool,
-    ) {
+    ) -> bool {
+        let Sent { guild, owner, .. } = sent;
         let dedication = if self.switches.public_text {
             Cow::Borrowed(dedication)
         } else {
@@ -576,6 +703,7 @@ impl Board {
                 .pending
                 .retain(|p| p.guild != guild || p.owner != owner);
             inner.pending.push_back(Pending {
+                id,
                 guild,
                 owner,
                 dedication: dedication.clone().into_owned(),
@@ -584,25 +712,101 @@ impl Board {
             self.news.notify_one();
         }
         if self.switches.site {
-            inner.recent.push_front(SiteEntry {
-                guild,
-                table: table_number(guild),
-                from: dedication.from.show().to_owned(),
-                to: dedication.to.show().to_owned(),
-                line: dedication.line.text().to_owned(),
-                at: unix,
-            });
+            inner
+                .recent
+                .push_front(SiteEntry::new(id, guild, &dedication, sent.unix, false));
             inner.recent.truncate(SITE_MAX);
         }
+        self.switches.site
+    }
+
+    /// The dedication on air must leave the status at once.
+    fn pull_on_air(&self, inner: &mut Inner) {
+        inner.on_air = None;
+        inner.pulled = true;
+        self.news.notify_one();
     }
 
     fn drop_public(&self, inner: &mut Inner, guild: u64) {
         inner.pending.retain(|p| p.guild != guild);
         inner.recent.retain(|e| e.guild != guild);
-        if inner.on_air == Some(guild) {
-            inner.on_air = None;
-            inner.pulled = true;
-            self.news.notify_one();
+        if inner.on_air.is_some_and(|(g, _)| g == guild) {
+            self.pull_on_air(inner);
+        }
+    }
+
+    /// An owner removed this dedication (`/sterge-dedicatie`): off the website, out of
+    /// the presence queue, and out of the status at once if it is up. Returns its guild
+    /// when it was found anywhere.
+    pub fn remove(&self, id: i64) -> Option<u64> {
+        let mut inner = self.lock();
+        let mut guild = None;
+        if let Some(i) = inner.recent.iter().position(|e| e.id == id) {
+            guild = inner.recent.remove(i).map(|e| e.guild);
+        }
+        if let Some(i) = inner.pending.iter().position(|p| p.id == id) {
+            guild = inner.pending.remove(i).map(|p| p.guild);
+        }
+        if let Some((g, _)) = inner.on_air.filter(|(_, on)| *on == id) {
+            guild = Some(g);
+            self.pull_on_air(&mut inner);
+        }
+        guild
+    }
+
+    /// Fills the website list from stored rows at startup: public ones not removed, of
+    /// guilds whose dedications are on (`guild_on`), as the switches allow now, newest
+    /// first, at most [`SITE_MAX`]. They never go to the presence and are never shown as
+    /// "La microfon" ([`SiteEntry::on_mic`]). Returns how many were restored.
+    pub fn restore(
+        &self,
+        rows: impl IntoIterator<Item = Row>,
+        guild_on: impl Fn(u64) -> bool,
+    ) -> usize {
+        if !self.switches.enabled || !self.switches.site {
+            return 0;
+        }
+        let mut entries: Vec<SiteEntry> = rows
+            .into_iter()
+            .filter(|r| r.public && !r.removed && guild_on(r.guild_id))
+            .filter_map(|r| {
+                let line = stored_line(r.kind, r.text.as_deref())?;
+                let mut public = PublicDedication::new(&r.from_name, &r.to_name, line);
+                if !self.switches.public_text {
+                    public = public.without_text().into_owned();
+                }
+                let at = u64::try_from(r.created_at).unwrap_or(0);
+                Some(SiteEntry::new(r.id, r.guild_id, &public, at, true))
+            })
+            .collect();
+        entries.sort_by(|a, b| b.at.cmp(&a.at).then(b.id.cmp(&a.id)));
+        let mut inner = self.lock();
+        entries.retain(|e| inner.recent.iter().all(|r| r.id != e.id));
+        let room = SITE_MAX.saturating_sub(inner.recent.len());
+        let restored = entries.len().min(room);
+        inner.recent.extend(entries.into_iter().take(restored));
+        restored
+    }
+
+    /// Retention: forgets website entries sent before `cutoff` (unix seconds).
+    pub fn purge_before(&self, cutoff: u64) {
+        self.lock().recent.retain(|e| e.at >= cutoff);
+    }
+
+    /// Drops what belongs to guilds `keep` refuses (they removed the bot).
+    pub fn retain_guilds(&self, keep: impl Fn(u64) -> bool) {
+        let mut inner = self.lock();
+        let mut gone: Vec<u64> = inner
+            .recent
+            .iter()
+            .map(|e| e.guild)
+            .chain(inner.pending.iter().map(|p| p.guild))
+            .filter(|g| !keep(*g))
+            .collect();
+        gone.sort_unstable();
+        gone.dedup();
+        for guild in gone {
+            self.drop_public(&mut inner, guild);
         }
     }
 
@@ -642,7 +846,7 @@ impl Board {
         })?;
         let pending = inner.pending.remove(pick)?;
         inner.shown.insert(pending.guild, now);
-        inner.on_air = Some(pending.guild);
+        inner.on_air = Some((pending.guild, pending.id));
         inner.pulled = false;
         Some(pending.dedication)
     }
@@ -1171,11 +1375,11 @@ mod tests {
         for i in 0..(GUILD_MAX as u64 + 3) {
             let now = t0 + Duration::from_secs(i);
             assert_eq!(board.admit(1, owner, now, true), Ok(()));
-            board.accept_as(1, owner, &p("Sef"), now, i, true);
+            accept_as(&board, 1, owner, &p("Sef"), now, i, true);
         }
         // A regular user is still limited, and owners did not use up the guild's quota.
         assert_eq!(board.admit(1, 100, t0, false), Ok(()));
-        board.accept_as(1, 100, &p("Ion"), t0, 0, false);
+        accept_as(&board, 1, 100, &p("Ion"), t0, 0, false);
         assert!(matches!(
             board.admit(1, 100, t0 + Duration::from_secs(30), false),
             Err(Limited::User(_))
@@ -1189,9 +1393,9 @@ mod tests {
         let board = Board::new(Switches::default());
         board.strike(3, t0);
         assert!(board.strike(3, t0));
-        board.accept_as(3, 100, &p("Ion"), t0, 1, false);
+        accept_as(&board, 3, 100, &p("Ion"), t0, 1, false);
         assert!(board.site().unwrap().is_empty());
-        board.accept_as(3, owner, &p("Sef"), t0, 2, true);
+        accept_as(&board, 3, owner, &p("Sef"), t0, 2, true);
         assert_eq!(board.site().unwrap()[0].from, "Sef");
         // The switches still apply to owners.
         let off = Board::new(Switches {
@@ -1199,7 +1403,7 @@ mod tests {
             site: false,
             ..Switches::default()
         });
-        off.accept_as(1, owner, &p("Sef"), t0, 1, true);
+        accept_as(&off, 1, owner, &p("Sef"), t0, 1, true);
         assert_eq!(off.take_for_presence(t0), None);
         assert_eq!(off.site(), None);
         // Owner text: no content filter, still kept technically safe.
@@ -1244,5 +1448,263 @@ mod tests {
         );
         assert!(q.tick(t0 + SLOT));
         assert_eq!(q.current(), Some(&sample(9)));
+    }
+
+    fn accept_as(
+        board: &Board,
+        guild: u64,
+        user: u64,
+        d: &PublicDedication,
+        now: Instant,
+        unix: u64,
+        owner: bool,
+    ) -> bool {
+        let sent = Sent {
+            guild,
+            from: user,
+            to: 0,
+            unix,
+            owner,
+        };
+        board.accept_as(sent, 1_000_000 + unix as i64, d, now)
+    }
+
+    fn memory_db() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::sql::init(&conn).unwrap();
+        conn
+    }
+
+    fn sent(guild: u64, unix: u64) -> Sent {
+        Sent {
+            guild,
+            from: 111_111_111_111_111_111,
+            to: 222_222_222_222_222_222,
+            unix,
+            owner: false,
+        }
+    }
+
+    #[test]
+    fn records_hold_what_was_accepted() {
+        let d = Dedication::new("Mario <3", "Sorinel", preset_msg()).with_id(5);
+        let row = d.record(sent(42, 1_765_570_000), true);
+        assert_eq!(
+            (row.id, row.created_at, row.guild_id, row.table_no),
+            (5, 1_765_570_000, 42, table_number(42))
+        );
+        assert_eq!(
+            (row.from_user_id, row.to_user_id),
+            (111_111_111_111_111_111, 222_222_222_222_222_222)
+        );
+        assert_eq!(
+            (row.from_name.as_str(), row.to_name.as_str()),
+            ("Mario <3", "Sorinel")
+        );
+        assert_eq!(
+            (row.kind, row.text.as_deref()),
+            (Kind::Preset, Some(preset().text()))
+        );
+        assert!(row.public && !row.removed);
+        let own = Dedication::new("A", "B", Message::classify("ne vedem diseara").unwrap());
+        assert_eq!(own.record(sent(1, 1), false).kind, Kind::Custom);
+        let owner = Dedication::new("A", "B", Message::classify_owner("orice, sefu").unwrap());
+        let row = owner.record(
+            Sent {
+                owner: true,
+                ..sent(1, 1)
+            },
+            true,
+        );
+        assert_eq!(
+            (row.kind, row.text.as_deref()),
+            (Kind::Owner, Some("orice, sefu"))
+        );
+    }
+
+    #[test]
+    fn rejected_text_is_never_stored() {
+        let conn = memory_db();
+        let texts = [
+            "ne vedem diseara la masa",
+            "esti o pizda",
+            "intra pe discord.gg/abc",
+            "suna la 0722123456",
+            "sa-ti mearga bine valoare",
+            "FUCK YOU",
+            "salut @everyone",
+            "pentru frati, cu drag",
+        ];
+        let mut accepted = Vec::new();
+        for (i, text) in texts.iter().enumerate() {
+            // The command's path: a refused text is answered and goes no further.
+            let Ok(message) = Message::classify(text) else {
+                continue;
+            };
+            let d = Dedication::new("Mario", "Sorinel", message).with_id(i as i64 + 1);
+            crate::db::sql::insert(&conn, &d.record(sent(1, 1_000 + i as u64), true)).unwrap();
+            accepted.push(i as i64 + 1);
+        }
+        let rows = crate::db::sql::latest(&conn, 25).unwrap();
+        let mut ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+        ids.reverse();
+        assert_eq!(ids, accepted);
+        assert_eq!(ids, [1, 5, 8]);
+        let all = format!("{rows:?}").to_lowercase();
+        for bad in ["pizda", "discord", "0722", "fuck", "everyone"] {
+            assert!(!all.contains(bad), "{bad} stored");
+        }
+    }
+
+    #[test]
+    fn restart_restores_the_site_list_newest_first_never_on_mic() {
+        let conn = memory_db();
+        let mut id = 0;
+        let mut put = |guild: u64, at: u64, text: &str, edit: &dyn Fn(&mut Row)| {
+            id += 1;
+            let message =
+                Message::classify(text).unwrap_or(Message::Own(Approved::owner(text).unwrap()));
+            let d = Dedication::new("Mario", "Sorinel", message).with_id(id);
+            let mut row = d.record(sent(guild, at), true);
+            edit(&mut row);
+            crate::db::sql::insert(&conn, &row).unwrap();
+            id
+        };
+        for i in 0..15 {
+            put(i % 3 + 1, 10_000 + i * 100, preset().text(), &|_| {});
+        }
+        // Newer than all of those, but not for the website.
+        put(1, 20_000, "removed one", &|r| r.removed = true);
+        put(1, 20_001, "never public", &|r| r.public = false);
+        put(9, 20_002, "guild switched off", &|_| {});
+        // Stored as custom, but the filter refuses it now: it stays off the site.
+        put(2, 20_003, "esti o pizda", &|r| r.kind = Kind::Custom);
+        let own = put(3, 20_004, "noroc la toata masa", &|_| {});
+
+        let rows = crate::db::sql::recent_public(&conn, 50).unwrap();
+        let board = Board::new(Switches::default());
+        assert_eq!(board.restore(rows.clone(), |g| g != 9), SITE_MAX);
+        let site = board.site().unwrap();
+        assert_eq!(site.len(), SITE_MAX);
+        assert_eq!(site[0].id, own);
+        assert_eq!(site[0].line, "noroc la toata masa");
+        assert_eq!(site[1].at, 10_000 + 14 * 100);
+        assert!(site.windows(2).all(|w| w[0].at > w[1].at), "newest first");
+        assert!(site
+            .iter()
+            .all(|e| e.restored && e.table == table_number(e.guild)));
+        // Never "La microfon", not even right after it was sent; never in the status.
+        for e in &site {
+            assert!(!e.on_mic(e.at), "{e:?}");
+        }
+        assert!(!board.has_pending(Instant::now()));
+        assert_eq!(board.take_for_presence(Instant::now()), None);
+
+        // A new one goes on top and is on the microphone for one slot only.
+        let now = 30_000;
+        let fresh = board.accept(2, 7, &sample(0).public, Instant::now(), now);
+        let site = board.site().unwrap();
+        assert_eq!((site.len(), site[0].id), (SITE_MAX, fresh));
+        assert!(site[0].on_mic(now) && site[0].on_mic(now + SLOT.as_secs() - 1));
+        assert!(!site[0].on_mic(now + SLOT.as_secs()));
+        assert!(!site[1].on_mic(now));
+
+        // Personal texts stay in their server after a restart too.
+        let local = Board::new(Switches {
+            public_text: false,
+            ..Switches::default()
+        });
+        local.restore(rows.clone(), |g| g != 9);
+        let site = local.site().unwrap();
+        assert_eq!(site[0].line, i18n::plain(Key::SitePersonal));
+        assert_eq!(site[1].line, preset().text());
+        // Website switched off: nothing restored.
+        let off = Board::new(Switches {
+            site: false,
+            ..Switches::default()
+        });
+        assert_eq!(off.restore(rows, |_| true), 0);
+    }
+
+    #[test]
+    fn owner_removal_hides_it_everywhere_at_once() {
+        let board = Board::new(Switches::default());
+        let t0 = Instant::now();
+        let d = |from: &str| PublicDedication::new(from, "Sorinel", PublicLine::Preset(preset()));
+        let on_air = board.accept(1, 10, &d("Unu"), t0, 100);
+        let waiting = board.accept(2, 20, &d("Doi"), t0, 101);
+        assert_eq!(board.take_for_presence(t0).unwrap().from.show(), "Unu");
+        assert!(!board.take_pulled());
+        let last = board.accept(3, 30, &d("Trei"), t0, 102);
+
+        // In the status now: leaves it at once, and the website.
+        assert_eq!(board.remove(on_air), Some(1));
+        assert!(board.take_pulled());
+        assert!(board.site().unwrap().iter().all(|e| e.id != on_air));
+        // Waiting for the status: it never gets there.
+        assert_eq!(board.remove(waiting), Some(2));
+        assert!(!board.take_pulled(), "nothing else was on air");
+        assert_eq!(board.take_for_presence(t0).unwrap().from.show(), "Trei");
+        assert_eq!(board.take_for_presence(t0), None);
+        assert_eq!(board.remove(last), Some(3));
+        assert!(board.take_pulled());
+        assert_eq!(board.site().unwrap(), []);
+        assert_eq!(board.remove(last), None);
+
+        // A restored entry is removed the same way.
+        let conn = memory_db();
+        let row = Dedication::new("A", "B", preset_msg())
+            .with_id(77)
+            .record(sent(4, 1), true);
+        crate::db::sql::insert(&conn, &row).unwrap();
+        board.restore(crate::db::sql::recent_public(&conn, 10).unwrap(), |_| true);
+        assert_eq!(board.remove(77), Some(4));
+        assert_eq!(board.site().unwrap(), []);
+
+        // The guild's Live queue drops it too.
+        let mut q = Queue::default();
+        let a = sample(0).with_id(1);
+        let b = sample(1).with_id(2);
+        let c = sample(2).with_id(3);
+        for x in [&a, &b, &c] {
+            q.push(x.clone(), t0);
+        }
+        assert_eq!(q.remove(2, t0), Some(false), "a waiting one");
+        assert_eq!(q.remove(1, t0), Some(true), "the one on screen");
+        assert_eq!(q.current(), Some(&c));
+        assert_eq!(q.remove(9, t0), None);
+        assert_eq!(q.remove(3, t0), Some(true));
+        assert!(q.current().is_none());
+    }
+
+    #[test]
+    fn guild_leave_and_retention_forget_restored_entries() {
+        let conn = memory_db();
+        for (id, guild, at) in [
+            (1, 10, 1_000),
+            (2, 20, 2_000),
+            (3, 10, 3_000),
+            (4, 30, 4_000),
+        ] {
+            let row = Dedication::new("A", "B", preset_msg())
+                .with_id(id)
+                .record(sent(guild, at), true);
+            crate::db::sql::insert(&conn, &row).unwrap();
+        }
+        let board = Board::new(Switches::default());
+        assert_eq!(
+            board.restore(crate::db::sql::recent_public(&conn, 10).unwrap(), |_| true),
+            4
+        );
+        // The bot was removed from guild 10.
+        board.hide_guild(10);
+        let ids = |b: &Board| b.site().unwrap().iter().map(|e| e.id).collect::<Vec<_>>();
+        assert_eq!(ids(&board), [4, 2]);
+        // Guilds left while offline.
+        board.retain_guilds(|g| g != 30);
+        assert_eq!(ids(&board), [2]);
+        // Retention.
+        board.purge_before(2_001);
+        assert_eq!(ids(&board), Vec::<i64>::new());
     }
 }

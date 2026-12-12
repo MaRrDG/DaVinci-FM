@@ -373,17 +373,26 @@ pub fn stats_body(live: Option<(usize, usize, usize)>) -> String {
 }
 
 /// `/api/dedications` body: newest first. Only what a [`SiteEntry`] holds can get here:
-/// table number, sanitized names and a preset line.
-pub fn dedications_body(entries: &[SiteEntry]) -> String {
+/// table number, sanitized names and the public line, never ids. `live` marks the one
+/// the page may show "La microfon" ([`SiteEntry::on_mic`]: sent in this run, under two
+/// minutes ago; never one restored after a restart).
+pub fn dedications_body(entries: &[SiteEntry], now: u64) -> String {
     let list: Vec<serde_json::Value> = entries
         .iter()
         .map(|e| {
             serde_json::json!({
                 "table": e.table, "from": e.from, "to": e.to, "line": e.line, "at": e.at,
+                "live": e.on_mic(now),
             })
         })
         .collect();
     serde_json::Value::Array(list).to_string()
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 fn json(body: String) -> Response {
@@ -413,7 +422,7 @@ async fn api_stats(State(state): State<AppState>) -> Response {
 async fn api_dedications(State(state): State<AppState>) -> Response {
     json(state.dedications_json.get(|| {
         let entries = state.live.as_ref().and_then(|live| live.dedications());
-        dedications_body(&entries.unwrap_or_default())
+        dedications_body(&entries.unwrap_or_default(), unix_now())
     }))
 }
 
@@ -804,11 +813,13 @@ mod tests {
             None,
             2_000,
         );
-        let body = dedications_body(&live.dedications().unwrap());
+        let body = dedications_body(&live.dedications().unwrap(), 2_030);
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         let list = v.as_array().unwrap();
         assert_eq!(list.len(), 2);
         assert_eq!(list[0]["at"], 2_000, "newest first");
+        assert_eq!(list[0]["live"], true, "sent 30 s ago: at the microphone");
+        assert_eq!(list[1]["live"], false);
         assert_eq!(list[1]["from"], "Mario");
         assert_eq!(list[1]["to"], "Sorinel");
         assert_eq!(
@@ -824,7 +835,7 @@ mod tests {
                 .keys()
                 .map(String::as_str)
                 .collect();
-            assert_eq!(fields, ["at", "from", "line", "table", "to"]);
+            assert_eq!(fields, ["at", "from", "line", "live", "table", "to"]);
             let table = entry["table"].as_u64().unwrap();
             assert!((1..=40).contains(&table));
         }
@@ -849,7 +860,7 @@ mod tests {
             let live = FakeLive::new(switches);
             live.accept(1, "Mario", "Sorinel", None, 1_000);
             assert_eq!(
-                dedications_body(&live.dedications().unwrap_or_default()),
+                dedications_body(&live.dedications().unwrap_or_default(), 1_000),
                 "[]"
             );
         }
@@ -916,6 +927,10 @@ mod tests {
         let v = get(&with_bot, "/api/dedications").await;
         assert_eq!(v.as_array().map(Vec::len), Some(3));
         assert_eq!(v[0]["from"], "Mario");
+        assert_eq!(
+            (&v[0]["live"], &v[1]["live"]),
+            (&true.into(), &false.into())
+        );
 
         let web_only = start(None, stats).await;
         let v = get(&web_only, "/api/stats").await;

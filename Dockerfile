@@ -2,7 +2,8 @@
 
 # ---- build ----
 FROM rust:1-bookworm AS builder
-# cmake builds the vendored libopus statically (no libopus needed at runtime).
+# cmake builds the vendored libopus statically (no libopus needed at runtime). The bundled
+# SQLite (rusqlite "bundled") is compiled with the image's gcc, also nothing needed at runtime.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends cmake pkg-config \
     && rm -rf /var/lib/apt/lists/*
