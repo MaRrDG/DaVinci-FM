@@ -1,0 +1,70 @@
+<body>
+<div class="ticker" role="region" aria-label="Dedicații">
+<span class="ticker-tab">Dedicații</span>
+<div class="ticker-view">
+<div class="ticker-track">
+<ul>
+<li>Dedicație de la Bombardieru' pentru toți invidioșii, să moară de ciudă</li>
+<li>Fratele meu Sorinel din Germania, te pup, valoare</li>
+<li>Pentru dușmani: DaVinci FM e pe server, voi nu</li>
+<li>Salutăm toată Galați-ul</li>
+<li>Costel de la Brăila, ți-am dat bormașina înapoi, nu mai zice la lume</li>
+<li>Pentru Florinel, care a pus botul pe server la 3 noaptea: respect</li>
+<li>Ionuț, zice mama să vii acasă, s-a răcit ciorba</li>
+<li>Pentru cei care au zis că nu merge: merge</li>
+</ul>
+<ul aria-hidden="true">
+<li>Dedicație de la Bombardieru' pentru toți invidioșii, să moară de ciudă</li>
+<li>Fratele meu Sorinel din Germania, te pup, valoare</li>
+<li>Pentru dușmani: DaVinci FM e pe server, voi nu</li>
+<li>Salutăm toată Galați-ul</li>
+<li>Costel de la Brăila, ți-am dat bormașina înapoi, nu mai zice la lume</li>
+<li>Pentru Florinel, care a pus botul pe server la 3 noaptea: respect</li>
+<li>Ionuț, zice mama să vii acasă, s-a răcit ciorba</li>
+<li>Pentru cei care au zis că nu merge: merge</li>
+</ul>
+</div>
+</div>
+</div>
+
+<main>
+<header class="hero">
+<img class="logo" src="/logo.jpg" width="640" height="640" alt="Logo DaVinci FM: literele DFM din aur, încrustate cu diamante și pietre prețioase, cu un lanț gros de aur">
+<h1><span class="metal">DaVinci FM</span></h1>
+<p class="line">Manele non-stop, direct pe Discord. Fără reclame, fără pauze, fără invidie.</p>
+<a class="cta" href="{{INVITE}}">Adaugă pe server</a>
+</header>
+
+<section class="onair" aria-labelledby="onair-h">
+<div class="onair-bar"><span class="live"><i></i>Live</span><h2 id="onair-h">Acum la radio</h2></div>
+<p class="song" id="song" aria-live="polite">Se încarcă melodia…</p>
+</section>
+
+<section class="menu" aria-labelledby="menu-h">
+<h2 id="menu-h"><span class="metal">Meniu VIP</span></h2>
+<p class="menu-sub">Se comandă cu slash, direct pe chat.</p>
+<dl>
+<div><dt><code>/radio</code></dt><dd>Gratis. Valoare inestimabilă.</dd></div>
+<div><dt><code>/stop</code></dt><dd>Doar dacă sună nevasta.</dd></div>
+<div><dt><code>/now</code></dt><dd>Ca să știi ce ceri la dedicație.</dd></div>
+<div><dt><code>/help</code></dt><dd>Pentru cumnatul venit prima oară.</dd></div>
+</dl>
+<p class="bill">Nota de plată: 0 lei. Bacșișul se dă în respect.</p>
+</section>
+
+<section class="rules" aria-labelledby="rules-h">
+<h2 id="rules-h"><span class="metal">Reguli de intrare</span></h2>
+<ol>
+<li><span>Adaugi botul pe server. Butonul de aur de mai sus, nu altul.</span></li>
+<li><span>Intri pe un canal de voce. Cu gașca, că singur nu e chef.</span></li>
+<li><span>Scrii <code>/radio</code>. Botul vine după tine și dă drumul la muzică.</span></li>
+<li><span>Când pleacă toată lumea, pleacă și el. E băiat educat.</span></li>
+</ol>
+<p>Conducerea localului</p>
+</section>
+</main>
+<script>
+(function(){var el=document.getElementById("song");
+function tick(){fetch("/api/now",{cache:"no-store"}).then(function(r){return r.ok?r.json():null}).then(function(j){if(j){el.textContent=j.song||"Între melodii. Revine imediat."}}).catch(function(){})}
+tick();setInterval(tick,20000)})();
+</script>

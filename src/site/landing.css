@@ -1,0 +1,77 @@
+/* Dedications ticker, like the lower-third crawl on music TV */
+.ticker{display:flex;align-items:stretch;background:#0d0b08;border-bottom:2px solid #000;
+  box-shadow:inset 0 2px 0 #b17b17,inset 0 -1px 0 rgba(233,194,90,.3);font-weight:700;font-size:.98rem}
+.ticker-tab{flex:none;display:flex;align-items:center;padding:.55rem .9rem;background:var(--red);color:#fff;
+  font:400 .85rem/1 "Bungee",Impact,sans-serif;letter-spacing:.03em;box-shadow:4px 0 0 #000}
+.ticker-view{flex:1;overflow:hidden;min-width:0}
+.ticker-track{display:flex;width:max-content;animation:crawl 70s linear infinite}
+.ticker-track ul{display:flex;margin:0;padding:0;list-style:none}
+.ticker-track li{display:flex;align-items:center;white-space:nowrap;padding:.55rem 0;color:var(--cream)}
+.ticker-track li::after{content:"";width:.5rem;height:.5rem;margin:0 1.4rem;transform:rotate(45deg);background:var(--gold)}
+.ticker:hover .ticker-track{animation-play-state:paused}
+@keyframes crawl{to{transform:translateX(-50%)}}
+
+main{max-width:960px;margin:0 auto;padding:0 1.25rem}
+.hero{text-align:center;padding:1.5rem 0 1rem}
+.logo{display:block;width:min(520px,94vw);height:auto;margin:0 auto -1.5rem;
+  -webkit-mask-image:radial-gradient(circle at 50% 50%,#000 52%,transparent 71%);mask-image:radial-gradient(circle at 50% 50%,#000 52%,transparent 71%)}
+h1{margin:0;font:400 clamp(2.3rem,9.5vw,5.4rem)/1 "Bungee",Impact,sans-serif}
+.line{margin:1rem auto 0;max-width:34ch;font-size:clamp(1.1rem,3vw,1.35rem);font-weight:600;text-wrap:balance}
+.cta{position:relative;display:inline-block;margin-top:2rem;padding:1.05rem 2.1rem;overflow:hidden;
+  font:400 clamp(1.05rem,4vw,1.45rem)/1.1 "Bungee",Impact,sans-serif;color:#2a1903;text-decoration:none;
+  background:var(--metal);border-radius:10px;border:1px solid #fff3c4;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.7),inset 0 -3px 0 rgba(90,55,5,.45),0 5px 0 #5c3a07,0 0 0 3px #1c1205,0 12px 30px rgba(233,194,90,.25)}
+.cta::after{content:"";position:absolute;top:-40%;bottom:-40%;left:-70%;width:40%;transform:skewX(-22deg);
+  background:linear-gradient(90deg,transparent,rgba(255,255,255,.8),transparent);transition:left .7s ease}
+.cta:hover{color:#000}
+.cta:hover::after{left:140%}
+.cta:active{transform:translateY(3px);box-shadow:inset 0 1px 0 rgba(255,255,255,.7),0 2px 0 #5c3a07,0 0 0 3px #1c1205}
+
+section{margin-top:4rem}
+h2{margin:0;font:400 clamp(1.5rem,5vw,2.2rem)/1.15 "Bungee",Impact,sans-serif}
+
+/* On-air lower third */
+.onair{max-width:720px;margin-left:auto;margin-right:auto;filter:drop-shadow(0 12px 24px rgba(0,0,0,.6))}
+.onair-bar{display:flex;align-items:stretch;width:fit-content;max-width:100%}
+.live{display:flex;align-items:center;gap:.45rem;padding:.35rem .75rem;background:var(--red);color:#fff;
+  font:400 .9rem/1 "Bungee",Impact,sans-serif}
+.live i{width:.55rem;height:.55rem;border-radius:50%;background:#fff;animation:blink 1.2s ease-in-out infinite}
+@keyframes blink{50%{opacity:.25}}
+.onair h2{padding:.4rem 1rem .35rem;background:var(--metal-x);color:#241602;font-size:1rem;line-height:1.2;
+  clip-path:polygon(0 0,100% 0,calc(100% - .8rem) 100%,0 100%);padding-right:1.6rem}
+.song{margin:0;padding:1rem 1.25rem;min-height:3.6rem;background:linear-gradient(90deg,rgba(8,6,4,.96),rgba(20,15,8,.92));
+  border-left:4px solid var(--red);border-bottom:2px solid #b17b17;
+  font-size:clamp(1.15rem,3.6vw,1.6rem);font-weight:800;color:#fff;overflow-wrap:anywhere}
+
+/* VIP bottle menu */
+.menu{max-width:720px;margin-left:auto;margin-right:auto;padding:2rem clamp(1.1rem,4vw,2.5rem);text-align:center;
+  background:#0b0906;border:1px solid #b17b17;outline:1px solid rgba(233,194,90,.35);outline-offset:-8px;border-radius:4px}
+.menu-sub{margin:.4rem 0 1.6rem;color:var(--muted);font-style:italic}
+.menu dl{margin:0;text-align:left}
+.menu dl div{display:flex;align-items:baseline;gap:.6rem;padding:.6rem 0}
+.menu dl div::before{content:"";order:2;flex:1 1 1.5rem;min-width:1.5rem;border-bottom:3px dotted rgba(233,194,90,.55);transform:translateY(-.3rem)}
+.menu dt{order:1;flex:none}
+.menu dt code{font:400 1.2rem/1 "Bungee",Impact,sans-serif;color:var(--gold)}
+.menu dd{order:3;margin:0;max-width:58%;text-align:right;font-weight:700}
+.bill{margin:1.4rem 0 0;padding-top:1rem;border-top:1px solid rgba(233,194,90,.3);color:var(--muted)}
+
+/* House rules sign */
+.rules{max-width:640px;margin-left:auto;margin-right:auto;padding:1.8rem clamp(1.1rem,4vw,2.2rem);
+  background:linear-gradient(#141008,#0a0805) padding-box,var(--metal) border-box;border:4px double transparent;border-radius:6px}
+.rules h2{text-align:center;margin-bottom:1.2rem}
+.rules ol{margin:0;padding:0;list-style:none;counter-reset:r}
+.rules li{counter-increment:r;display:grid;grid-template-columns:3.6rem 1fr;align-items:baseline;padding:.55rem 0;border-bottom:1px solid rgba(233,194,90,.15)}
+.rules li::before{content:"Art. " counter(r);grid-column:1;font:400 .85rem/1 "Bungee",Impact,sans-serif;color:var(--gold);white-space:nowrap}
+.rules li:last-child{border-bottom:0}
+.rules p{margin:1.1rem 0 0;text-align:right;color:var(--muted);font-style:italic;font-size:.95rem}
+
+@media (max-width:520px){
+  .menu dl div{flex-wrap:wrap}
+  .menu dd{max-width:none;flex-basis:100%;text-align:right}
+  .menu dl div::before{order:2}
+  .rules li{grid-template-columns:3.4rem 1fr;column-gap:.2rem}
+}
+@media (prefers-reduced-motion:reduce){
+  *,*::before,*::after{animation:none!important;transition:none!important}
+  .ticker-view{overflow-x:auto}
+}

@@ -1,0 +1,17 @@
+services:
+  davinci-fm:
+    build: .
+    image: davinci-fm:latest
+    container_name: davinci-fm
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "127.0.0.1:3015:8080"
+    mem_limit: 512m
+    # Time to leave voice channels and delete now-playing messages on SIGTERM.
+    stop_grace_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

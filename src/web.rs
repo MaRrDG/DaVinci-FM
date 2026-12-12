@@ -1,0 +1,546 @@
+//! Tiny HTTP server: landing page, terms, privacy, logo and health.
+
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::State;
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::Router;
+
+use crate::config::{Config, INVITE_URL};
+use crate::nowplaying::{api_now_body, NowCache};
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+const TERMS_MD: &str = include_str!("../docs/terms.md");
+const PRIVACY_MD: &str = include_str!("../docs/privacy.md");
+const CONTACT_PLACEHOLDER: &str = "CONTACT_PLACEHOLDER";
+const DEFAULT_CONTACT: &str = "Contact: see the bot's Discord profile";
+
+/// Counters shared between the bot and the HTTP server.
+#[derive(Default)]
+pub struct Stats {
+    pub ready: AtomicBool,
+    pub guilds: AtomicUsize,
+    pub playing: AtomicUsize,
+}
+
+/// Pages rendered once at startup.
+struct Pages {
+    index: String,
+    terms: String,
+    privacy: String,
+    not_found: String,
+}
+
+#[derive(Clone)]
+struct AppState {
+    stats: Arc<Stats>,
+    now: Arc<NowCache>,
+    pages: Arc<Pages>,
+}
+
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Replace the contact placeholder and render markdown to an HTML fragment.
+pub fn render_markdown(md: &str, contact: Option<&str>) -> String {
+    let contact = escape_html(contact.unwrap_or(DEFAULT_CONTACT));
+    let md = md.replace(CONTACT_PLACEHOLDER, &contact);
+    let mut opts = pulldown_cmark::Options::empty();
+    opts.insert(pulldown_cmark::Options::ENABLE_TABLES);
+    opts.insert(pulldown_cmark::Options::ENABLE_STRIKETHROUGH);
+    let parser = pulldown_cmark::Parser::new_ext(&md, opts);
+    let mut html = String::with_capacity(md.len() * 2);
+    pulldown_cmark::html::push_html(&mut html, parser);
+    html
+}
+
+const HEAD_HTML: &str = include_str!("site/head.html");
+const FOOT_HTML: &str = include_str!("site/foot.html");
+const LANDING_HTML: &str = include_str!("site/landing.html");
+const DOC_HTML: &str = include_str!("site/doc.html");
+const BASE_CSS: &str = include_str!("site/base.css");
+const LANDING_CSS: &str = include_str!("site/landing.css");
+const DOC_CSS: &str = include_str!("site/doc.css");
+const LOGO_JPG: &[u8] = include_bytes!("../assets/logo.jpg");
+
+/// Fill `{{KEY}}` placeholders in one pass (inserted values are never re-scanned).
+fn fill(template: &str, vars: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len() + 256);
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        match after.find("}}") {
+            Some(end) => {
+                let key = &after[..end];
+                match vars.iter().find(|(k, _)| *k == key) {
+                    Some((_, v)) => out.push_str(v),
+                    None => {
+                        out.push_str("{{");
+                        out.push_str(key);
+                        out.push_str("}}");
+                    }
+                }
+                rest = &after[end + 2..];
+            }
+            None => {
+                out.push_str("{{");
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+struct PageSpec<'a> {
+    lang: &'a str,
+    title: &'a str,
+    description: &'a str,
+    path: &'a str,
+    css: &'a str,
+    body: &'a str,
+}
+
+fn page(site: &Site, spec: &PageSpec<'_>) -> String {
+    let invite = escape_html(INVITE_URL);
+    let site_url = escape_html(&site.url);
+    let contact = escape_html(&site.contact);
+    let head = fill(
+        HEAD_HTML,
+        &[
+            ("LANG", spec.lang),
+            ("TITLE", &escape_html(spec.title)),
+            ("DESCRIPTION", &escape_html(spec.description)),
+            ("SITE_URL", &site_url),
+            ("PATH", spec.path),
+            ("CSS", spec.css),
+        ],
+    );
+    let body = fill(spec.body, &[("INVITE", &invite)]);
+    let foot = fill(FOOT_HTML, &[("INVITE", &invite), ("CONTACT", &contact)]);
+    format!("{head}{body}{foot}")
+}
+
+/// Site settings used when rendering pages.
+pub struct Site {
+    pub url: String,
+    /// Contact line (already defaulted when unset).
+    pub contact: String,
+}
+
+impl Site {
+    pub fn new(site_url: &str, contact: Option<&str>) -> Self {
+        Self {
+            url: site_url.trim_end_matches('/').to_owned(),
+            contact: contact.unwrap_or(DEFAULT_CONTACT).to_owned(),
+        }
+    }
+}
+
+const DESCRIPTION: &str =
+    "Manele non-stop, direct pe Discord. Bagă botul pe server, intră pe voce și scrie /radio.";
+
+impl Pages {
+    fn render(site: &Site) -> Self {
+        let landing_css = format!("{BASE_CSS}{LANDING_CSS}");
+        let doc_css = format!("{BASE_CSS}{DOC_CSS}");
+        let doc = |title: &str, path: &str, md: &str| {
+            let content = render_markdown(md, Some(&site.contact));
+            let body = fill(DOC_HTML, &[("CONTENT", &content)]);
+            page(
+                site,
+                &PageSpec {
+                    lang: "en",
+                    title,
+                    description: DESCRIPTION,
+                    path,
+                    css: &doc_css,
+                    body: &body,
+                },
+            )
+        };
+        Self {
+            index: page(
+                site,
+                &PageSpec {
+                    lang: "ro",
+                    title: "DaVinci FM · Manele non-stop pe Discord",
+                    description: DESCRIPTION,
+                    path: "/",
+                    css: &landing_css,
+                    body: LANDING_HTML,
+                },
+            ),
+            terms: doc("DaVinci FM · Terms of Service", "/terms", TERMS_MD),
+            privacy: doc("DaVinci FM · Privacy Policy", "/privacy", PRIVACY_MD),
+            not_found: page(
+                site,
+                &PageSpec {
+                    lang: "ro",
+                    title: "DaVinci FM · 404",
+                    description: DESCRIPTION,
+                    path: "/",
+                    css: &doc_css,
+                    body: &fill(
+                        DOC_HTML,
+                        &[(
+                            "CONTENT",
+                            "<h1>404</h1><p>Pagina asta nu există, barosane. <a href=\"/\">Înapoi în club</a></p>",
+                        )],
+                    ),
+                },
+            ),
+        }
+    }
+}
+
+/// Health status code and JSON body.
+pub fn health_body(ready: bool, guilds: usize, playing: usize) -> (u16, String) {
+    let body = serde_json::json!({
+        "status": if ready { "ok" } else { "starting" },
+        "guilds": guilds,
+        "playing": playing,
+        "version": VERSION,
+    });
+    (if ready { 200 } else { 503 }, body.to_string())
+}
+
+async fn health(State(state): State<AppState>) -> Response {
+    let s = &state.stats;
+    let (code, body) = health_body(
+        s.ready.load(Ordering::Relaxed),
+        s.guilds.load(Ordering::Relaxed),
+        s.playing.load(Ordering::Relaxed),
+    );
+    let status = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (
+        status,
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+fn html(status: StatusCode, body: &str) -> Response {
+    (
+        status,
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=300"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        body.to_owned(),
+    )
+        .into_response()
+}
+
+async fn index(State(state): State<AppState>) -> Response {
+    html(StatusCode::OK, &state.pages.index)
+}
+
+async fn terms(State(state): State<AppState>) -> Response {
+    html(StatusCode::OK, &state.pages.terms)
+}
+
+async fn privacy(State(state): State<AppState>) -> Response {
+    html(StatusCode::OK, &state.pages.privacy)
+}
+
+async fn not_found(State(state): State<AppState>) -> Response {
+    html(StatusCode::NOT_FOUND, &state.pages.not_found)
+}
+
+async fn api_now(State(state): State<AppState>) -> Response {
+    let song = state.now.get().await;
+    (
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "public, max-age=15"),
+        ],
+        api_now_body(song.as_deref()),
+    )
+        .into_response()
+}
+
+async fn logo() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "image/jpeg"),
+            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        LOGO_JPG,
+    )
+        .into_response()
+}
+
+pub fn router(stats: Arc<Stats>, now: Arc<NowCache>, site: &Site) -> Router {
+    let state = AppState {
+        stats,
+        now,
+        pages: Arc::new(Pages::render(site)),
+    };
+    Router::new()
+        .route("/", get(index))
+        .route("/terms", get(terms))
+        .route("/privacy", get(privacy))
+        .route("/health", get(health))
+        .route("/logo.jpg", get(logo))
+        .route("/api/now", get(api_now))
+        .fallback(not_found)
+        .with_state(state)
+}
+
+/// Bind and serve forever. Errors are logged; the bot keeps running without the site.
+pub async fn serve(config: &Config, stats: Arc<Stats>, now: Arc<NowCache>) {
+    let site = Site::new(&config.site_url, config.contact.as_deref());
+    let app = router(stats, now, &site);
+    let listener = match tokio::net::TcpListener::bind(&config.http_bind).await {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::error!(bind = %config.http_bind, error = %e, "HTTP server failed to bind");
+            return;
+        }
+    };
+    tracing::info!(bind = %config.http_bind, "HTTP server listening");
+    if let Err(e) = axum::serve(listener, app).await {
+        tracing::error!(error = %e, "HTTP server stopped");
+    }
+}
+
+/// Address to probe for a given bind address (wildcards become loopback).
+pub fn probe_addr(bind: &str) -> String {
+    match bind.rsplit_once(':') {
+        Some(("0.0.0.0", port)) | Some(("", port)) => format!("127.0.0.1:{port}"),
+        Some(("[::]", port)) => format!("[::1]:{port}"),
+        _ => bind.to_owned(),
+    }
+}
+
+/// Extract the status code from an HTTP status line.
+pub fn parse_status(response: &str) -> Option<u16> {
+    let line = response.lines().next()?;
+    let mut parts = line.split_whitespace();
+    if !parts.next()?.starts_with("HTTP/") {
+        return None;
+    }
+    parts.next()?.parse().ok()
+}
+
+/// `--healthcheck`: GET /health on the local server; true when it answered 200.
+pub fn healthcheck(bind: &str) -> bool {
+    let addr = probe_addr(bind);
+    let run = || -> std::io::Result<Option<u16>> {
+        let sock = addr
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| std::io::Error::other("no address"))?;
+        let mut stream = TcpStream::connect_timeout(&sock, Duration::from_secs(3))?;
+        stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+        stream
+            .write_all(b"GET /health HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+        let mut buf = Vec::with_capacity(512);
+        stream.take(4096).read_to_end(&mut buf)?;
+        Ok(parse_status(&String::from_utf8_lossy(&buf)))
+    };
+    matches!(run(), Ok(Some(200)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_now() -> Arc<NowCache> {
+        Arc::new(NowCache::new(reqwest::Client::new()))
+    }
+
+    #[test]
+    fn markdown_renders_and_substitutes_contact() {
+        let html = render_markdown(
+            "# Title\n\n## Contact\nCONTACT_PLACEHOLDER\n",
+            Some("me@example.com"),
+        );
+        assert!(html.contains("<h1>Title</h1>"));
+        assert!(html.contains("<h2>Contact</h2>"));
+        assert!(html.contains("me@example.com"));
+        assert!(!html.contains(CONTACT_PLACEHOLDER));
+    }
+
+    #[test]
+    fn markdown_default_contact_and_escaping() {
+        let html = render_markdown("CONTACT_PLACEHOLDER", None);
+        assert!(
+            html.contains("Contact: see the bot&#39;s Discord profile")
+                || html.contains("Contact: see the bot's Discord profile")
+        );
+        let html = render_markdown("CONTACT_PLACEHOLDER", Some("<script>x</script>"));
+        assert!(!html.contains("<script>"));
+    }
+
+    #[test]
+    fn fill_is_single_pass() {
+        let out = fill("a {{X}} b {{Y}} {{NOPE}} {{", &[("X", "{{Y}}"), ("Y", "2")]);
+        assert_eq!(out, "a {{Y}} b 2 {{NOPE}} {{");
+    }
+
+    #[test]
+    fn real_docs_render() {
+        let pages = Pages::render(&Site::new("https://x.example/", Some("ops@example.com")));
+        for p in [&pages.terms, &pages.privacy, &pages.index] {
+            assert!(p.starts_with("<!DOCTYPE html>"));
+            assert!(p.contains("<h1>") || p.contains("<h1 "));
+            assert!(p.contains("ops@example.com"));
+            assert!(!p.contains(CONTACT_PLACEHOLDER));
+            assert!(!p.contains("{{"), "unfilled placeholder");
+            assert!(
+                p.contains("<meta property=\"og:image\" content=\"https://x.example/logo.jpg\">")
+            );
+            assert!(p.contains("rel=\"icon\" type=\"image/jpeg\" href=\"/logo.jpg\""));
+            assert!(p.contains("href=\"/terms\"") && p.contains("href=\"/privacy\""));
+            assert!(p.contains("Făcut cu valoare în România"));
+        }
+        // The source station is named only in the Terms of Service.
+        for p in [&pages.privacy, &pages.index, &pages.not_found] {
+            assert!(
+                !p.to_lowercase().contains("tequila"),
+                "station named publicly"
+            );
+        }
+        assert!(pages.terms.to_lowercase().contains("tequila"));
+        // No emoji anywhere on the site (pictographs live above U+2600).
+        for p in [&pages.terms, &pages.privacy, &pages.index, &pages.not_found] {
+            assert!(
+                !p.chars().any(|c| ('\u{1F000}'..='\u{1FAFF}').contains(&c)),
+                "emoji found"
+            );
+        }
+        assert!(pages.terms.contains("Terms of Service"));
+        assert!(pages.privacy.contains("Privacy Policy"));
+        assert!(pages.index.contains(&escape_html(INVITE_URL)));
+        assert!(pages.index.contains("Adaugă pe server"));
+        assert!(pages.index.contains("prefers-reduced-motion"));
+        for cmd in ["/radio", "/stop", "/now", "/help"] {
+            assert!(
+                pages.index.contains(&format!("<code>{cmd}</code>")),
+                "{cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_contact_on_pages() {
+        let pages = Pages::render(&Site::new("https://x.example", None));
+        assert!(pages
+            .privacy
+            .contains("Contact: see the bot&#39;s Discord profile"));
+        assert!(pages
+            .index
+            .contains("Contact: see the bot&#39;s Discord profile"));
+    }
+
+    #[test]
+    fn logo_is_jpeg() {
+        assert_eq!(&LOGO_JPG[..3], &[0xFF, 0xD8, 0xFF]);
+        assert!(LOGO_JPG.len() < 200 * 1024);
+    }
+
+    #[test]
+    fn health_json_shape() {
+        let (code, body) = health_body(true, 12, 3);
+        assert_eq!(code, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["status"], "ok");
+        assert_eq!(v["guilds"], 12);
+        assert_eq!(v["playing"], 3);
+        assert_eq!(v["version"], VERSION);
+        assert_eq!(v.as_object().map(|o| o.len()), Some(4));
+
+        let (code, body) = health_body(false, 0, 0);
+        assert_eq!(code, 503);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_ne!(v["status"], "ok");
+    }
+
+    #[test]
+    fn probe_and_status_parsing() {
+        assert_eq!(probe_addr("0.0.0.0:8080"), "127.0.0.1:8080");
+        assert_eq!(probe_addr("[::]:9000"), "[::1]:9000");
+        assert_eq!(probe_addr("127.0.0.1:3015"), "127.0.0.1:3015");
+        assert_eq!(parse_status("HTTP/1.1 200 OK\r\n\r\n{}"), Some(200));
+        assert_eq!(
+            parse_status("HTTP/1.0 503 Service Unavailable\r\n"),
+            Some(503)
+        );
+        assert_eq!(parse_status("garbage"), None);
+        assert_eq!(parse_status(""), None);
+    }
+
+    #[tokio::test]
+    async fn healthcheck_against_live_server() {
+        let stats = Arc::new(Stats::default());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let app = router(
+            stats.clone(),
+            test_now(),
+            &Site::new("http://localhost", None),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let a = addr.clone();
+        let before = tokio::task::spawn_blocking(move || healthcheck(&a))
+            .await
+            .unwrap();
+        assert!(!before, "503 before ready");
+        stats.ready.store(true, Ordering::Relaxed);
+        let after = tokio::task::spawn_blocking(move || healthcheck(&addr))
+            .await
+            .unwrap();
+        assert!(after, "200 once ready");
+    }
+
+    /// Dev preview of the site: `PREVIEW_SECS=120 cargo test preview_site -- --ignored`,
+    /// then open http://127.0.0.1:18080/.
+    #[tokio::test]
+    #[ignore]
+    async fn preview_site() {
+        let secs = std::env::var("PREVIEW_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(60);
+        let stats = Arc::new(Stats::default());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:18080")
+            .await
+            .unwrap();
+        let app = router(
+            stats,
+            Arc::new(NowCache::new(crate::player::http_client().unwrap())),
+            &Site::new("http://127.0.0.1:18080", None),
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(secs), axum::serve(listener, app)).await;
+    }
+}

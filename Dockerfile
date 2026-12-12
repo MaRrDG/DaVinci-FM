@@ -1,0 +1,38 @@
+# syntax=docker/dockerfile:1
+
+# ---- build ----
+FROM rust:1-bookworm AS builder
+# cmake builds the vendored libopus statically (no libopus needed at runtime).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends cmake pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+ENV LIBOPUS_NO_PKG=1 \
+    LIBOPUS_STATIC=1
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+COPY docs ./docs
+COPY assets ./assets
+# Registry and target dir live in BuildKit cache mounts, so dependency builds are reused.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/src/target \
+    cargo build --release --locked \
+    && cp target/release/davinci-fm /usr/local/bin/davinci-fm
+
+# ---- runtime ----
+FROM debian:bookworm-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --no-create-home --uid 10001 --shell /usr/sbin/nologin davinci
+COPY --from=builder /usr/local/bin/davinci-fm /usr/local/bin/davinci-fm
+# Fewer glibc malloc arenas keeps RSS low with many threads.
+ENV MALLOC_ARENA_MAX=2 \
+    HTTP_BIND=0.0.0.0:8080 \
+    RUST_LOG=info
+USER davinci
+EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+    CMD ["/usr/local/bin/davinci-fm", "--healthcheck"]
+ENTRYPOINT ["/usr/local/bin/davinci-fm"]

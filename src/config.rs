@@ -1,0 +1,146 @@
+//! Configuration from environment variables.
+
+use std::fmt;
+use std::time::Duration;
+
+pub const DEFAULT_SITE_URL: &str = "https://davinci-fm.mario-theodor.ro";
+pub const DEFAULT_HTTP_BIND: &str = "0.0.0.0:8080";
+pub const DEFAULT_AUTO_LEAVE_SECS: u64 = 90;
+pub const INVITE_URL: &str = "https://discord.com/oauth2/authorize?client_id=1581330677645705361&scope=bot+applications.commands&permissions=3230720";
+
+#[derive(Clone)]
+pub struct Config {
+    pub token: String,
+    pub auto_leave: Duration,
+    pub dev_guild_id: Option<u64>,
+    pub http_bind: String,
+    pub contact: Option<String>,
+    pub site_url: String,
+    /// 0 = unlimited.
+    pub max_active_guilds: usize,
+}
+
+// Never print the token.
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("token", &"<redacted>")
+            .field("auto_leave", &self.auto_leave)
+            .field("dev_guild_id", &self.dev_guild_id)
+            .field("http_bind", &self.http_bind)
+            .field("contact", &self.contact)
+            .field("site_url", &self.site_url)
+            .field("max_active_guilds", &self.max_active_guilds)
+            .finish()
+    }
+}
+
+impl Config {
+    pub fn from_env() -> Result<Self, String> {
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    /// Build the config from any key lookup (testable without touching the process env).
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let non_empty = |k: &str| {
+            get(k)
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        };
+
+        let token = non_empty("DISCORD_TOKEN").ok_or("DISCORD_TOKEN is required")?;
+        let auto_leave_secs = match non_empty("AUTO_LEAVE_SECS") {
+            Some(v) => v.parse::<u64>().map_err(|_| {
+                format!("AUTO_LEAVE_SECS must be a whole number of seconds, got {v:?}")
+            })?,
+            None => DEFAULT_AUTO_LEAVE_SECS,
+        };
+        let dev_guild_id = match non_empty("DEV_GUILD_ID") {
+            Some(v) => Some(
+                v.parse::<u64>()
+                    .ok()
+                    .filter(|id| *id != 0)
+                    .ok_or_else(|| format!("DEV_GUILD_ID must be a guild id, got {v:?}"))?,
+            ),
+            None => None,
+        };
+        let max_active_guilds = match non_empty("MAX_ACTIVE_GUILDS") {
+            Some(v) => v
+                .parse::<usize>()
+                .map_err(|_| format!("MAX_ACTIVE_GUILDS must be a number, got {v:?}"))?,
+            None => 0,
+        };
+        let site_url = non_empty("SITE_URL")
+            .unwrap_or_else(|| DEFAULT_SITE_URL.to_owned())
+            .trim_end_matches('/')
+            .to_owned();
+
+        Ok(Self {
+            token,
+            auto_leave: Duration::from_secs(auto_leave_secs),
+            dev_guild_id,
+            http_bind: non_empty("HTTP_BIND").unwrap_or_else(|| DEFAULT_HTTP_BIND.to_owned()),
+            contact: non_empty("CONTACT"),
+            site_url,
+            max_active_guilds,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn cfg(pairs: &[(&str, &str)]) -> Result<Config, String> {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        Config::from_lookup(|k| map.get(k).cloned())
+    }
+
+    #[test]
+    fn defaults() {
+        let c = cfg(&[("DISCORD_TOKEN", "abc")]).unwrap();
+        assert_eq!(c.auto_leave, Duration::from_secs(90));
+        assert_eq!(c.dev_guild_id, None);
+        assert_eq!(c.http_bind, "0.0.0.0:8080");
+        assert_eq!(c.site_url, DEFAULT_SITE_URL);
+        assert_eq!(c.max_active_guilds, 0);
+        assert_eq!(c.contact, None);
+    }
+
+    #[test]
+    fn token_required_and_redacted() {
+        assert!(cfg(&[]).is_err());
+        assert!(cfg(&[("DISCORD_TOKEN", "  ")]).is_err());
+        let c = cfg(&[("DISCORD_TOKEN", "supersecret")]).unwrap();
+        assert!(!format!("{c:?}").contains("supersecret"));
+    }
+
+    #[test]
+    fn parses_overrides() {
+        let c = cfg(&[
+            ("DISCORD_TOKEN", "t"),
+            ("AUTO_LEAVE_SECS", "30"),
+            ("DEV_GUILD_ID", "123456789012345678"),
+            ("SITE_URL", "https://x.example/"),
+            ("MAX_ACTIVE_GUILDS", "50"),
+            ("CONTACT", "a@b.c"),
+        ])
+        .unwrap();
+        assert_eq!(c.auto_leave, Duration::from_secs(30));
+        assert_eq!(c.dev_guild_id, Some(123456789012345678));
+        assert_eq!(c.site_url, "https://x.example");
+        assert_eq!(c.max_active_guilds, 50);
+        assert_eq!(c.contact.as_deref(), Some("a@b.c"));
+    }
+
+    #[test]
+    fn rejects_garbage() {
+        assert!(cfg(&[("DISCORD_TOKEN", "t"), ("AUTO_LEAVE_SECS", "x")]).is_err());
+        assert!(cfg(&[("DISCORD_TOKEN", "t"), ("DEV_GUILD_ID", "abc")]).is_err());
+        assert!(cfg(&[("DISCORD_TOKEN", "t"), ("MAX_ACTIVE_GUILDS", "-1")]).is_err());
+    }
+}
