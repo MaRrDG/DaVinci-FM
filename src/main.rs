@@ -96,6 +96,16 @@ async fn run(config: Arc<Config>) -> ExitCode {
         tokio::spawn(async move { web::serve(&config, stats, now_cache).await });
     }
 
+    if config.web_only {
+        info!("WEB_ONLY mode: serving the website only, no Discord connection");
+        stats
+            .ready
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        wait_for_shutdown().await;
+        info!("bye");
+        return ExitCode::SUCCESS;
+    }
+
     let handler = Handler {
         player: player.clone(),
         config: config.clone(),

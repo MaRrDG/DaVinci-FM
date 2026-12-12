@@ -18,6 +18,8 @@ pub struct Config {
     pub site_url: String,
     /// 0 = unlimited.
     pub max_active_guilds: usize,
+    /// Serve only the website (no Discord connection); the bot runs elsewhere.
+    pub web_only: bool,
 }
 
 // Never print the token.
@@ -31,6 +33,7 @@ impl fmt::Debug for Config {
             .field("contact", &self.contact)
             .field("site_url", &self.site_url)
             .field("max_active_guilds", &self.max_active_guilds)
+            .field("web_only", &self.web_only)
             .finish()
     }
 }
@@ -48,7 +51,17 @@ impl Config {
                 .filter(|v| !v.is_empty())
         };
 
-        let token = non_empty("DISCORD_TOKEN").ok_or("DISCORD_TOKEN is required")?;
+        let web_only = matches!(
+            non_empty("WEB_ONLY")
+                .map(|v| v.to_ascii_lowercase())
+                .as_deref(),
+            Some("1" | "true" | "yes")
+        );
+        let token = match non_empty("DISCORD_TOKEN") {
+            Some(t) => t,
+            None if web_only => String::new(),
+            None => return Err("DISCORD_TOKEN is required".into()),
+        };
         let auto_leave_secs = match non_empty("AUTO_LEAVE_SECS") {
             Some(v) => v.parse::<u64>().map_err(|_| {
                 format!("AUTO_LEAVE_SECS must be a whole number of seconds, got {v:?}")
@@ -83,6 +96,7 @@ impl Config {
             contact: non_empty("CONTACT"),
             site_url,
             max_active_guilds,
+            web_only,
         })
     }
 }
@@ -117,6 +131,18 @@ mod tests {
         assert!(cfg(&[("DISCORD_TOKEN", "  ")]).is_err());
         let c = cfg(&[("DISCORD_TOKEN", "supersecret")]).unwrap();
         assert!(!format!("{c:?}").contains("supersecret"));
+        assert!(!c.web_only);
+    }
+
+    #[test]
+    fn web_only_needs_no_token() {
+        let c = cfg(&[("WEB_ONLY", "1")]).unwrap();
+        assert!(c.web_only);
+        assert!(cfg(&[("WEB_ONLY", "true")]).unwrap().web_only);
+        assert!(
+            cfg(&[("WEB_ONLY", "0")]).is_err(),
+            "no token and not web-only"
+        );
     }
 
     #[test]
