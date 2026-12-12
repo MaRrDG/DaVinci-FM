@@ -5,29 +5,43 @@
 //!
 //! The mixer thread produces one RTP packet per 20 ms tick and, upstream, sends it
 //! from that same thread. On hosts where the hypervisor freezes single vCPUs for
-//! 50–170 ms, the packets leave late and then in a burst. The pacer decouples
+//! 50–650 ms, the packets leave late and then in a burst. The pacer decouples
 //! *production* from *transmission*:
 //!
-//! * every packet handed to a [`Stream`] gets a due time on an even 20 ms grid,
-//!   [`Config::delay`] in the future ([`Schedule`]), so a late burst from the mixer
-//!   is spread back out as long as the mixer is not later than the delay;
-//! * a small pool of sender threads, each pinned to a different CPU, all watch the
-//!   same due-time ordered queue. Whichever thread is awake at the due time sends
-//!   the packet, so a single frozen vCPU no longer delays transmission.
+//! * every packet handed to a [`Stream`] gets a due time [`Config::delay`] in the
+//!   future ([`Schedule`]), so a late burst from the mixer is spread back out as long
+//!   as the mixer is not later than the delay;
+//! * all streams share **one 20 ms grid** (ticks counted from the pacer's start): a
+//!   stream is moved onto it when it is anchored, so the packets of every stream fall
+//!   due at the same instants and a sender thread wakes once per tick, however many
+//!   streams there are;
+//! * a small pool of sender threads, each pinned to a different CPU, wakes
+//!   **staggered**: thread 0 at the tick, thread `k` [`Config::stagger`] × `k` later.
+//!   Each one sends whatever is due and still unsent, so normally thread 0 sends
+//!   everything and the others only look, but a frozen vCPU delays a packet by a few
+//!   milliseconds at most.
+//!
+//! # Queues and claims
+//!
+//! Each stream owns a ring of packets (`Lane`) written only by its mixer thread.
+//! A sender *claims* the oldest packet of a lane by advancing the lane's `head`
+//! counter with a compare-and-swap, and only then sends it: every packet is sent
+//! exactly once and no lock is held across the `send` system call. The sender threads
+//! never wait for a lock at all (packet bytes are copied out under a shared read
+//! lock, the stream list is refreshed with `try_lock`), so a thread frozen at any
+//! point cannot hold up the others.
 
 use crate::constants::TIMESTEP_LENGTH;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use std::{
-    cmp::Ordering as CmpOrdering,
-    collections::BinaryHeap,
     io::{ErrorKind, Result as IoResult},
     net::UdpSocket,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
         OnceLock,
     },
-    thread,
+    thread::{self, Thread},
     time::{Duration, Instant},
 };
 use tracing::{debug, warn};
@@ -49,13 +63,22 @@ pub const MAX_DELAY_MS: u64 = 5000;
 pub const DEFAULT_MAX_THREADS: usize = 4;
 /// Hard upper bound on the number of sender threads.
 pub const MAX_THREADS: usize = 16;
-/// Spacing between consecutive packets of one stream.
+/// Spacing between consecutive packets of one stream, and the period of the grid.
 pub const SPACING: Duration = TIMESTEP_LENGTH;
 /// A stream may run this far beyond the playout delay before it is re-anchored.
 pub const BACKLOG_SLACK: Duration = Duration::from_secs(1);
+/// Largest gap between the wake-ups of two consecutive sender threads in one tick
+/// (see [`Config::stagger`]).
+pub const STAGGER: Duration = Duration::from_micros(2500);
 
-/// Longest time a sender thread sleeps without looking at the queue again.
-const MAX_SLEEP: Duration = Duration::from_millis(20);
+const SPACING_NS: u64 = SPACING.as_nanos() as u64;
+/// With nothing queued for this long, a sender thread stops ticking and parks.
+const IDLE_AFTER: Duration = Duration::from_secs(1);
+/// Longest time a parked sender thread stays parked without looking around.
+const IDLE_PARK: Duration = Duration::from_secs(1);
+/// Extra ring cells per stream beyond the backlog cap, for packets which are past
+/// due but not sent yet (all sender threads held up at once).
+const LANE_HEADROOM: usize = 64;
 
 /// Pacer settings.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -151,6 +174,13 @@ impl Config {
             pinned.join(",")
         }
     }
+
+    /// How long after sender thread `k` thread `k + 1` wakes within a tick:
+    /// [`STAGGER`], or less when that many threads would not fit into one tick.
+    #[must_use]
+    pub fn stagger(&self) -> Duration {
+        STAGGER.min(SPACING / self.threads.clamp(1, MAX_THREADS) as u32)
+    }
 }
 
 /// Picks one CPU per thread, spread evenly over `allowed`.
@@ -219,6 +249,23 @@ fn pin_current_thread(_cpu: usize) -> IoResult<()> {
     Ok(())
 }
 
+/// Number of whole grid periods between `epoch` and `t` (0 if `t` is earlier).
+fn tick_floor(epoch: Instant, t: Instant) -> u64 {
+    (t.saturating_duration_since(epoch).as_nanos() / u128::from(SPACING_NS)) as u64
+}
+
+/// The first grid tick which is not before `t`.
+fn tick_ceil(epoch: Instant, t: Instant) -> u64 {
+    t.saturating_duration_since(epoch)
+        .as_nanos()
+        .div_ceil(u128::from(SPACING_NS)) as u64
+}
+
+/// The instant of grid tick `tick`.
+fn tick_time(epoch: Instant, tick: u64) -> Instant {
+    epoch + Duration::from_nanos(tick.saturating_mul(SPACING_NS))
+}
+
 /// Why a packet got the due time it got.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SlotKind {
@@ -244,13 +291,29 @@ pub struct Slot {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Schedule {
     prev_due: Option<Instant>,
+    /// Origin of the shared grid, if the stream is kept on one.
+    grid: Option<Instant>,
 }
 
 impl Schedule {
-    /// Creates a schedule with no packet assigned yet.
+    /// Creates a free-running schedule with no packet assigned yet: the stream is
+    /// anchored exactly one delay after the packet which anchors it.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a schedule whose due times all lie on the grid `epoch + n × SPACING`.
+    ///
+    /// Whenever the stream is (re-)anchored, the due time is moved to the next grid
+    /// tick, i.e. up to one [`SPACING`] later than a free-running schedule would put
+    /// it. Between anchors packets stay exactly one [`SPACING`] apart as usual.
+    #[must_use]
+    pub fn on_grid(epoch: Instant) -> Self {
+        Self {
+            prev_due: None,
+            grid: Some(epoch),
+        }
     }
 
     /// Assigns the due time of a packet which was produced at `now`.
@@ -259,7 +322,7 @@ impl Schedule {
             Some(due) if due >= now =>
                 if due - now > delay + BACKLOG_SLACK {
                     Slot {
-                        due: now + delay,
+                        due: self.anchor(now, delay),
                         kind: SlotKind::Overflow,
                     }
                 } else {
@@ -269,12 +332,20 @@ impl Schedule {
                     }
                 },
             _ => Slot {
-                due: now + delay,
+                due: self.anchor(now, delay),
                 kind: SlotKind::Anchored,
             },
         };
         self.prev_due = Some(slot.due);
         slot
+    }
+
+    fn anchor(&self, now: Instant, delay: Duration) -> Instant {
+        let due = now + delay;
+        match self.grid {
+            Some(epoch) => tick_time(epoch, tick_ceil(epoch, due)),
+            None => due,
+        }
     }
 }
 
@@ -283,13 +354,15 @@ impl Schedule {
 pub struct Stats {
     /// Packets handed to the pacer.
     pub enqueued: u64,
-    /// Packets passed to the socket (whether or not the send succeeded).
+    /// Packets claimed by a sender thread and passed to the socket (whether or not
+    /// the send succeeded).
     pub sent: u64,
     /// Times a stream was (re-)anchored: stream starts plus queue underruns.
     pub anchors: u64,
     /// Times a stream overflowed its backlog cap and was re-anchored.
     pub overflows: u64,
-    /// Queued packets discarded by backlog overflows.
+    /// Queued packets discarded: by backlog overflows, or (all sender threads held up
+    /// for over a second) because the stream's ring was full.
     pub dropped: u64,
     /// Sends which failed with an error other than `WouldBlock`.
     pub send_errors: u64,
@@ -297,45 +370,140 @@ pub struct Stats {
     pub wakeups: u64,
 }
 
-struct Item {
-    due: Instant,
-    /// Enqueue order, to keep equal due times first-in first-out.
-    order: u64,
-    stream: u64,
-    socket: Arc<UdpSocket>,
-    data: Vec<u8>,
+/// One ring cell of a [`Lane`].
+struct Cell {
+    /// Grid tick at which the packet in this cell is due.
+    tick: AtomicU64,
+    /// Lane index of the packet in this cell, and its bytes. Written by the lane's
+    /// producer, read (shared) by the sender threads.
+    data: RwLock<(u64, Vec<u8>)>,
 }
 
-impl PartialEq for Item {
-    fn eq(&self, other: &Self) -> bool {
-        self.due == other.due && self.order == other.order
+/// The packet queue of one stream: a ring written by one producer (the stream's
+/// mixer thread) and drained, in order, by whichever sender thread claims first.
+///
+/// Packets are numbered from 0; packet `i` lives in cell `i % cells.len()`. `head`
+/// is the next packet to send, `tail` the next to be produced. Due ticks never
+/// decrease from `head` to `tail`, so looking at the head packet is enough.
+struct Lane {
+    id: u64,
+    socket: UdpSocket,
+    cells: Box<[Cell]>,
+    head: AtomicU64,
+    tail: AtomicU64,
+    /// Set when the owning [`Stream`] is dropped: nothing more will be produced.
+    closed: AtomicBool,
+}
+
+impl Lane {
+    fn new(id: u64, socket: UdpSocket, len: usize) -> Self {
+        debug_assert!(len.is_power_of_two());
+        Self {
+            id,
+            socket,
+            cells: (0..len)
+                .map(|_| Cell {
+                    tick: AtomicU64::new(0),
+                    data: RwLock::new((u64::MAX, Vec::new())),
+                })
+                .collect(),
+            head: AtomicU64::new(0),
+            tail: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
+        }
     }
-}
 
-impl Eq for Item {}
-
-impl PartialOrd for Item {
-    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
-        Some(self.cmp(other))
+    fn cell(&self, index: u64) -> &Cell {
+        &self.cells[index as usize & (self.cells.len() - 1)]
     }
-}
 
-impl Ord for Item {
-    // Reversed: `BinaryHeap` is a max-heap and the earliest due time must be on top.
-    fn cmp(&self, other: &Self) -> CmpOrdering {
-        (other.due, other.order).cmp(&(self.due, self.order))
+    fn is_empty(&self) -> bool {
+        self.head.load(Ordering::Acquire) >= self.tail.load(Ordering::Acquire)
     }
-}
 
-#[derive(Default)]
-struct Queue {
-    heap: BinaryHeap<Item>,
-    next_order: u64,
+    /// Closed and fully sent: can be forgotten.
+    fn is_finished(&self) -> bool {
+        self.closed.load(Ordering::Acquire) && self.is_empty()
+    }
+
+    /// Producer only. Discards everything still queued; returns how many packets.
+    fn purge(&self, pending: &AtomicUsize) -> usize {
+        let tail = self.tail.load(Ordering::Relaxed);
+        let mut head = self.head.load(Ordering::Acquire);
+        while head < tail {
+            match self
+                .head
+                .compare_exchange(head, tail, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    let n = (tail - head) as usize;
+                    pending.fetch_sub(n, Ordering::SeqCst);
+                    return n;
+                },
+                // A sender claimed a packet in the meantime.
+                Err(current) => head = current,
+            }
+        }
+        0
+    }
+
+    /// Producer only. Appends a packet due at `tick`; returns how many packets
+    /// (queued ones, or this one) had to be discarded, normally 0.
+    fn push(&self, tick: u64, packet: &[u8], pending: &AtomicUsize) -> usize {
+        let tail = self.tail.load(Ordering::Relaxed);
+        let mut discarded = 0;
+
+        // Ring full: the sender threads are more than a second behind. Give up the
+        // oldest packet; if the claim fails a sender just took it, which also makes
+        // room.
+        let head = self.head.load(Ordering::Acquire);
+        if tail - head >= self.cells.len() as u64
+            && self
+                .head
+                .compare_exchange(head, head + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            pending.fetch_sub(1, Ordering::SeqCst);
+            discarded += 1;
+        }
+
+        let cell = self.cell(tail);
+        {
+            // Only a sender still looking at the packet which lived here one ring
+            // length ago can hold this lock; never wait for it (it may be frozen).
+            let Some(mut slot) = cell.data.try_write() else {
+                return discarded + 1;
+            };
+            slot.0 = tail;
+            slot.1.clear();
+            slot.1.extend_from_slice(packet);
+        }
+        cell.tick.store(tick, Ordering::Release);
+        // Counted before it becomes claimable, so the counter never underflows.
+        pending.fetch_add(1, Ordering::SeqCst);
+        self.tail.store(tail + 1, Ordering::Release);
+        discarded
+    }
 }
 
 struct Shared {
     delay: Duration,
-    queue: Mutex<Queue>,
+    /// Origin of the grid all streams are scheduled on.
+    epoch: Instant,
+    stagger: Duration,
+    /// Ring length of every lane (a power of two).
+    lane_len: usize,
+    /// Every live lane. Sender threads work on their own copy of this list and only
+    /// ever `try_lock` it.
+    lanes: Mutex<Vec<Arc<Lane>>>,
+    /// Bumped (under the `lanes` lock) whenever `lanes` changes.
+    lanes_version: AtomicU64,
+    /// Handles of the sender threads, for waking them when they are parked.
+    threads: OnceLock<Vec<Thread>>,
+    /// Sender threads currently parked (or about to park) because nothing is queued.
+    parked: AtomicUsize,
+    /// Packets queued in all lanes.
+    pending: AtomicUsize,
     shutdown: AtomicBool,
     next_stream: AtomicU64,
     recording: AtomicBool,
@@ -347,9 +515,22 @@ struct Shared {
     dropped: AtomicU64,
     send_errors: AtomicU64,
     wakeups: AtomicU64,
+    /// Packets sent by each sender thread.
+    sent_by: Box<[AtomicU64]>,
+    /// Test hook: nanoseconds each sender thread should play dead for.
+    stall_ns: Box<[AtomicU64]>,
 }
 
-/// A pool of pinned sender threads sharing one due-time ordered packet queue.
+impl Shared {
+    fn unpark_all(&self) {
+        for thread in self.threads.get().into_iter().flatten() {
+            thread.unpark();
+        }
+    }
+}
+
+/// A pool of pinned, staggered sender threads draining the packet queues of all
+/// streams on one shared 20 ms grid.
 ///
 /// Dropping a pacer stops its threads; packets still queued are then discarded.
 /// The process-wide pacer used for voice connections ([`global`]) is never dropped.
@@ -365,9 +546,19 @@ impl Pacer {
     /// # Errors
     /// Fails if a thread cannot be spawned.
     pub fn start(config: Config) -> IoResult<Self> {
+        let threads = config.threads.max(1);
+        let backlog = ((config.delay + BACKLOG_SLACK).as_nanos() / u128::from(SPACING_NS)) as usize;
+        let counters = || (0..threads).map(|_| AtomicU64::new(0)).collect();
         let shared = Arc::new(Shared {
             delay: config.delay,
-            queue: Mutex::new(Queue::default()),
+            epoch: Instant::now(),
+            stagger: config.stagger(),
+            lane_len: (backlog + 2 + LANE_HEADROOM).next_power_of_two(),
+            lanes: Mutex::new(Vec::new()),
+            lanes_version: AtomicU64::new(0),
+            threads: OnceLock::new(),
+            parked: AtomicUsize::new(0),
+            pending: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
             next_stream: AtomicU64::new(0),
             recording: AtomicBool::new(false),
@@ -379,17 +570,23 @@ impl Pacer {
             dropped: AtomicU64::new(0),
             send_errors: AtomicU64::new(0),
             wakeups: AtomicU64::new(0),
+            sent_by: counters(),
+            stall_ns: counters(),
         });
         // Constructed first so an early return stops the threads already running.
         let pacer = Self { shared, config };
 
-        for i in 0..pacer.config.threads.max(1) {
+        let mut handles = Vec::with_capacity(threads);
+        for i in 0..threads {
             let shared = pacer.shared.clone();
             let cpu = pacer.config.cpus.get(i).copied().flatten();
-            thread::Builder::new()
+            let handle = thread::Builder::new()
                 .name(format!("dfm-pacer-{i}"))
-                .spawn(move || sender_loop(&shared, cpu))?;
+                .spawn(move || sender_loop(&shared, i, cpu))?;
+            handles.push(handle.thread().clone());
         }
+        // Cannot be set already: this is the only place which sets it.
+        let _ = pacer.shared.threads.set(handles);
 
         Ok(pacer)
     }
@@ -405,11 +602,21 @@ impl Pacer {
     /// # Errors
     /// Fails if the socket cannot be cloned.
     pub fn stream(&self, socket: &UdpSocket) -> IoResult<Stream> {
+        let shared = &self.shared;
+        let lane = Arc::new(Lane::new(
+            shared.next_stream.fetch_add(1, Ordering::Relaxed),
+            socket.try_clone()?,
+            shared.lane_len,
+        ));
+        {
+            let mut lanes = shared.lanes.lock();
+            lanes.push(lane.clone());
+            shared.lanes_version.fetch_add(1, Ordering::Release);
+        }
         Ok(Stream {
-            shared: self.shared.clone(),
-            id: self.shared.next_stream.fetch_add(1, Ordering::Relaxed),
-            socket: Arc::new(socket.try_clone()?),
-            schedule: Mutex::new(Schedule::new()),
+            shared: shared.clone(),
+            lane,
+            schedule: Mutex::new(Schedule::on_grid(shared.epoch)),
         })
     }
 
@@ -428,10 +635,21 @@ impl Pacer {
         }
     }
 
-    /// Number of packets waiting for their due time.
+    /// Packets sent so far by each sender thread (index 0 is the primary, which wakes
+    /// at the tick; the others are its backups).
+    #[must_use]
+    pub fn sent_by_thread(&self) -> Vec<u64> {
+        self.shared
+            .sent_by
+            .iter()
+            .map(|n| n.load(Ordering::Relaxed))
+            .collect()
+    }
+
+    /// Number of packets not sent yet.
     #[must_use]
     pub fn queued(&self) -> usize {
-        self.shared.queue.lock().heap.len()
+        self.shared.pending.load(Ordering::SeqCst)
     }
 
     /// Turns recording of per-packet lateness on or off (diagnostics only: the log
@@ -446,11 +664,22 @@ impl Pacer {
     pub fn take_lateness(&self) -> Vec<Duration> {
         std::mem::take(&mut *self.shared.lateness.lock())
     }
+
+    /// Test hook: makes sender thread `index` do nothing for `duration`, starting at
+    /// its next wake-up, the way a frozen vCPU would.
+    #[doc(hidden)]
+    pub fn stall_thread(&self, index: usize, duration: Duration) {
+        if let Some(stall) = self.shared.stall_ns.get(index) {
+            stall.store(duration.as_nanos() as u64, Ordering::Relaxed);
+            self.shared.unpark_all();
+        }
+    }
 }
 
 impl Drop for Pacer {
     fn drop(&mut self) {
-        self.shared.shutdown.store(true, Ordering::Relaxed);
+        self.shared.shutdown.store(true, Ordering::SeqCst);
+        self.shared.unpark_all();
     }
 }
 
@@ -461,8 +690,7 @@ impl Drop for Pacer {
 /// own clone of the socket.
 pub struct Stream {
     shared: Arc<Shared>,
-    id: u64,
-    socket: Arc<UdpSocket>,
+    lane: Arc<Lane>,
     schedule: Mutex<Schedule>,
 }
 
@@ -485,47 +713,47 @@ impl Stream {
     /// Queues a copy of `packet` for transmission and returns its due time.
     pub fn send(&self, packet: &[u8]) -> Instant {
         let shared = &*self.shared;
-        let now = Instant::now();
-        let slot = self.schedule.lock().next(now, shared.delay);
 
-        let dropped = {
-            let mut queue = shared.queue.lock();
-            let dropped = if slot.kind == SlotKind::Overflow {
+        let (slot, dropped) = {
+            // Makes this the lane's only producer. Nothing but `send` on this very
+            // stream takes the lock, so the sender threads never depend on it.
+            let mut schedule = self.schedule.lock();
+            let slot = schedule.next(Instant::now(), shared.delay);
+            let mut dropped = 0;
+            if slot.kind == SlotKind::Overflow {
                 // Everything of this stream still queued is due after the new
                 // packet: discard it so that packets keep leaving in order.
-                let before = queue.heap.len();
-                queue.heap.retain(|item| item.stream != self.id);
-                before - queue.heap.len()
-            } else {
-                0
-            };
-            let order = queue.next_order;
-            queue.next_order += 1;
-            queue.heap.push(Item {
-                due: slot.due,
-                order,
-                stream: self.id,
-                socket: self.socket.clone(),
-                data: packet.to_vec(),
-            });
-            dropped
+                dropped += self.lane.purge(&shared.pending);
+            }
+            // The due time lies on the grid; rounding only guards against clocks whose
+            // arithmetic is not exact to the nanosecond.
+            let tick = tick_floor(shared.epoch, slot.due + SPACING / 2);
+            dropped += self.lane.push(tick, packet, &shared.pending);
+            (slot, dropped)
         };
 
+        // The sender threads stop ticking while nothing is queued.
+        if shared.parked.load(Ordering::SeqCst) > 0 {
+            shared.unpark_all();
+        }
+
         shared.enqueued.fetch_add(1, Ordering::Relaxed);
+        if dropped > 0 {
+            shared.dropped.fetch_add(dropped as u64, Ordering::Relaxed);
+        }
         match slot.kind {
             SlotKind::Paced => {},
             SlotKind::Anchored => {
                 shared.anchors.fetch_add(1, Ordering::Relaxed);
                 debug!(
-                    stream = self.id,
+                    stream = self.lane.id,
                     "pacer: stream anchored (start, or queue ran dry)"
                 );
             },
             SlotKind::Overflow => {
                 shared.overflows.fetch_add(1, Ordering::Relaxed);
-                shared.dropped.fetch_add(dropped as u64, Ordering::Relaxed);
                 debug!(
-                    stream = self.id,
+                    stream = self.lane.id,
                     dropped, "pacer: backlog cap exceeded, stream re-anchored"
                 );
             },
@@ -535,51 +763,159 @@ impl Stream {
     }
 }
 
-fn sender_loop(shared: &Shared, cpu: Option<usize>) {
+impl Drop for Stream {
+    fn drop(&mut self) {
+        // The sender threads forget the lane once it is empty.
+        self.lane.closed.store(true, Ordering::Release);
+    }
+}
+
+/// Per-thread scratch state of a sender thread.
+struct Sender<'a> {
+    shared: &'a Shared,
+    index: usize,
+    /// Copy of the packet being sent, so no lock is held during `send`.
+    buf: Vec<u8>,
+}
+
+impl Sender<'_> {
+    /// Sends every packet of `lane` which is due at `now_tick` and still unsent.
+    fn flush(&mut self, lane: &Lane, now_tick: u64) {
+        let shared = self.shared;
+        loop {
+            let head = lane.head.load(Ordering::Acquire);
+            if head >= lane.tail.load(Ordering::Acquire) {
+                return;
+            }
+            let cell = lane.cell(head);
+            let tick = cell.tick.load(Ordering::Acquire);
+            if tick > now_tick {
+                return;
+            }
+
+            // Copy the packet out under a shared lock (other sender threads may read
+            // it at the same time, and a reader frozen here blocks none of them)...
+            {
+                let Some(slot) = cell.data.try_read() else {
+                    return; // the cell is being reused: `head` has moved on
+                };
+                if slot.0 != head {
+                    return; // likewise; look again at the next wake-up
+                }
+                self.buf.clear();
+                self.buf.extend_from_slice(&slot.1);
+            }
+            // ...then claim it. Whoever wins this sends the packet, exactly once.
+            if lane
+                .head
+                .compare_exchange(head, head + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                continue; // another thread has it; is the next one due as well?
+            }
+            shared.sent.fetch_add(1, Ordering::Relaxed);
+            shared.sent_by[self.index].fetch_add(1, Ordering::Relaxed);
+
+            match lane.socket.send(&self.buf) {
+                Ok(_) => {},
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {},
+                Err(e) => {
+                    shared.send_errors.fetch_add(1, Ordering::Relaxed);
+                    debug!(stream = lane.id, "pacer: UDP send failed: {e}");
+                },
+            }
+            shared.pending.fetch_sub(1, Ordering::SeqCst);
+            if shared.recording.load(Ordering::Relaxed) {
+                // Diagnostics only (`--jitter-test`, `--bench-pacer`, tests).
+                let late = Instant::now().saturating_duration_since(tick_time(shared.epoch, tick));
+                shared.lateness.lock().push(late);
+            }
+        }
+    }
+}
+
+fn sender_loop(shared: &Shared, index: usize, cpu: Option<usize>) {
     if let Some(cpu) = cpu {
         if let Err(e) = pin_current_thread(cpu) {
             warn!("pacer: cannot pin sender thread to CPU {cpu}: {e}");
         }
     }
 
-    let mut due: Vec<Item> = Vec::new();
+    // This thread wakes at `phase + n × SPACING`: thread 0 on the grid ticks, the
+    // others a little later each.
+    let phase = shared.epoch + shared.stagger * index as u32;
+    let mut sender = Sender {
+        shared,
+        index,
+        buf: Vec::with_capacity(1500),
+    };
+    let mut lanes: Vec<Arc<Lane>> = Vec::new();
+    let mut lanes_version = 0;
+    let mut last_busy = Instant::now();
+
     while !shared.shutdown.load(Ordering::Relaxed) {
-        let now = Instant::now();
-
-        // Keep this critical section tiny: the thread may be frozen at any point,
-        // and the other sender threads need the lock to cover for it.
-        let next_due = {
-            let mut queue = shared.queue.lock();
-            while queue.heap.peek().is_some_and(|item| item.due <= now) {
-                due.extend(queue.heap.pop());
-            }
-            queue.heap.peek().map(|item| item.due)
-        };
-
-        if due.is_empty() {
-            let wait = next_due.map_or(MAX_SLEEP, |t| {
-                t.saturating_duration_since(now).min(MAX_SLEEP)
-            });
-            thread::sleep(wait);
-            shared.wakeups.fetch_add(1, Ordering::Relaxed);
+        if shared.stall_ns[index].load(Ordering::Relaxed) != 0 {
+            let stall = shared.stall_ns[index].swap(0, Ordering::Relaxed);
+            thread::sleep(Duration::from_nanos(stall));
             continue;
         }
 
-        for item in due.drain(..) {
-            match item.socket.send(&item.data) {
-                Ok(_) => {},
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {},
-                Err(e) => {
-                    shared.send_errors.fetch_add(1, Ordering::Relaxed);
-                    debug!(stream = item.stream, "pacer: UDP send failed: {e}");
-                },
-            }
-            shared.sent.fetch_add(1, Ordering::Relaxed);
-            if shared.recording.load(Ordering::Relaxed) {
-                let late = Instant::now().saturating_duration_since(item.due);
-                shared.lateness.lock().push(late);
+        // Pick up new and forgotten streams. Never wait for the list: if it is
+        // locked right now, the next wake-up will do.
+        if shared.lanes_version.load(Ordering::Acquire) != lanes_version {
+            if let Some(list) = shared.lanes.try_lock() {
+                lanes_version = shared.lanes_version.load(Ordering::Acquire);
+                lanes.clear();
+                lanes.extend(list.iter().cloned());
             }
         }
+
+        let now_tick = tick_floor(shared.epoch, Instant::now());
+        let mut finished = false;
+        for lane in &lanes {
+            sender.flush(lane, now_tick);
+            finished |= lane.is_finished();
+        }
+
+        if finished {
+            if let Some(mut list) = shared.lanes.try_lock() {
+                let before = list.len();
+                list.retain(|lane| !lane.is_finished());
+                if list.len() != before {
+                    shared.lanes_version.fetch_add(1, Ordering::Release);
+                }
+            }
+        }
+
+        let now = Instant::now();
+        if shared.pending.load(Ordering::SeqCst) != 0 {
+            last_busy = now;
+        }
+        if now.saturating_duration_since(last_busy) >= IDLE_AFTER {
+            // Nothing is playing: stop ticking until a packet is queued. `parked` is
+            // raised before the last look at `pending`, and `Stream::send` raises
+            // `pending` before it looks at `parked`, so a wake-up cannot be lost.
+            shared.parked.fetch_add(1, Ordering::SeqCst);
+            if shared.pending.load(Ordering::SeqCst) == 0
+                && !shared.shutdown.load(Ordering::SeqCst)
+                && shared.stall_ns[index].load(Ordering::Relaxed) == 0
+            {
+                thread::park_timeout(IDLE_PARK);
+            }
+            shared.parked.fetch_sub(1, Ordering::SeqCst);
+        } else {
+            let since = now.saturating_duration_since(phase).as_nanos() / u128::from(SPACING_NS);
+            let next = phase + Duration::from_nanos((since as u64 + 1).saturating_mul(SPACING_NS));
+            // `sleep` may return early on some platforms; a tick must not be missed.
+            loop {
+                let left = next.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                thread::sleep(left);
+            }
+        }
+        shared.wakeups.fetch_add(1, Ordering::Relaxed);
     }
 }
 

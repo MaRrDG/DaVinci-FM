@@ -71,6 +71,12 @@ The bot logs the pacer settings at startup (`UDP pacer ...`). To measure the gai
 docker compose run --rm --no-deps davinci-fm --jitter-test 30
 ```
 
+All servers share one 20 ms send grid, so the pacer's cost does not grow with the number of servers playing: each sender thread wakes 50 times a second, the first one sends, the others (2.5 ms apart) only step in when it is held up. To see what the pacer costs on a host (CPU time, wake-ups and lateness with 1, 10 and 40 simulated streams):
+
+```sh
+docker compose run --rm --no-deps davinci-fm --bench-pacer 10
+```
+
 `DFM_PACER=0` restores stock behaviour.
 
 ## Deploy (contabo-vps)

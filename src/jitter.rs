@@ -381,7 +381,7 @@ fn bench_receive(socket: &UdpSocket, streams: usize, stop: &AtomicBool) -> Recei
 }
 
 /// One line of the bench table.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct BenchRow {
     streams: usize,
     elapsed: Duration,
@@ -391,6 +391,8 @@ struct BenchRow {
     sent: u64,
     received: Received,
     lateness: Summary,
+    /// Packets sent by each sender thread over the whole run, primary first.
+    sent_by: Vec<u64>,
 }
 
 /// Runs `streams` simulated voice connections through a fresh pacer for `secs` seconds.
@@ -471,6 +473,7 @@ fn bench_one(streams: usize, secs: u64, config: &pacer::Config) -> std::io::Resu
         sent: stats.sent - stats0.sent,
         received,
         lateness,
+        sent_by: pacer.sent_by_thread(),
     })
 }
 
@@ -501,9 +504,15 @@ fn bench(secs: u64) -> std::io::Result<String> {
         "p99",
         "max",
     );
+    let mut shares = String::new();
     for streams in BENCH_STREAMS {
-        out.push_str(&bench_row(&bench_one(streams, secs, &config)?));
+        let row = bench_one(streams, secs, &config)?;
+        out.push_str(&bench_row(&row));
+        shares.push_str(&format!("{streams:>7}  {:?}\n", row.sent_by));
     }
+    out.push_str(&format!(
+        "\npackets sent by each sender thread (the primary first, then its backups):\n{shares}"
+    ));
     out.push_str(
         "\nuser/sys ms/s: CPU time of this whole process per second of wall time (10 ms/s = 1 % of\n\
          one core). It includes the simulated mixers and the local receiver, which wake 50 and\n\
@@ -825,6 +834,259 @@ mod tests {
         assert_eq!(got.len(), expected);
         assert!(got.windows(2).all(|w| w[0].0 < w[1].0));
         assert_eq!(got.last().unwrap().0, 499);
+    }
+
+    fn on_grid(t0: Instant, due: Instant) -> bool {
+        (due - t0).as_nanos() % SPACING.as_nanos() == 0
+    }
+
+    #[test]
+    fn grid_schedule_keeps_order_and_spacing() {
+        let t0 = Instant::now();
+        let mut s = Schedule::on_grid(t0);
+        // The stream starts 7 ms into a grid period: its first packet is moved to the
+        // next tick after now + delay (307 -> 320), the rest follow 20 ms apart.
+        for k in 0..500u64 {
+            let slot = s.next(at(t0, 7 + 20 * k), DELAY);
+            assert_eq!(slot.due, at(t0, 320 + 20 * k), "packet {k}");
+            assert!(on_grid(t0, slot.due), "packet {k}");
+            assert_eq!(slot.kind == SlotKind::Anchored, k == 0, "packet {k}");
+        }
+
+        // Already on a tick: not moved. Never earlier than now + delay, never a whole
+        // period later.
+        assert_eq!(
+            Schedule::on_grid(t0).next(at(t0, 40), DELAY).due,
+            at(t0, 340)
+        );
+        for start_us in [1u64, 999, 19_999, 20_001, 123_456] {
+            let now = t0 + Duration::from_micros(start_us);
+            let due = Schedule::on_grid(t0).next(now, DELAY).due;
+            assert!(on_grid(t0, due));
+            assert!(due >= now + DELAY && due < now + DELAY + SPACING);
+        }
+    }
+
+    #[test]
+    fn grid_schedule_spreads_a_burst_and_reanchors_on_the_grid() {
+        let t0 = Instant::now();
+        let mut s = Schedule::on_grid(t0);
+        // As in `schedule_spreads_a_burst_after_a_stall`, 3 ms off the grid.
+        let produced = [3, 23, 183, 183, 183, 183, 183, 183, 183, 183, 203, 223];
+        for (k, now_ms) in produced.into_iter().enumerate() {
+            let slot = s.next(at(t0, now_ms), DELAY);
+            assert_eq!(slot.due, at(t0, 320 + 20 * k as u64), "packet {k}");
+            assert_eq!(slot.kind == SlotKind::Anchored, k == 0, "packet {k}");
+        }
+
+        // The queue ran dry (last due: 540): anchored again, on the grid.
+        let slot = s.next(at(t0, 1003), DELAY);
+        assert_eq!((slot.due, slot.kind), (at(t0, 1320), SlotKind::Anchored));
+
+        // Backlog cap: a burst far beyond delay + slack is re-anchored on the grid.
+        let mut kinds = Vec::new();
+        for _ in 0..60 {
+            let slot = s.next(at(t0, 1003), DELAY);
+            assert!(on_grid(t0, slot.due));
+            kinds.push(slot.kind);
+        }
+        assert_eq!(
+            kinds.iter().filter(|k| **k == SlotKind::Overflow).count(),
+            1
+        );
+        let slot = s.next(at(t0, 1003), DELAY);
+        assert_eq!(slot.kind, SlotKind::Paced);
+    }
+
+    #[test]
+    fn pacer_stagger_fits_into_one_tick() {
+        for threads in 1..=16 {
+            let c = pacer_config(&[("DFM_PACER_THREADS", &threads.to_string())], 16, &[]);
+            assert!(c.stagger() <= pacer::STAGGER);
+            assert!(c.stagger() * threads as u32 <= SPACING, "{threads} threads");
+        }
+        assert_eq!(pacer_config(&[], 8, &[]).stagger(), pacer::STAGGER);
+    }
+
+    /// Splits what `rx` got into one sequence list per stream.
+    fn collect_lanes(
+        rx: &UdpSocket,
+        lanes: usize,
+        count: usize,
+        timeout: Duration,
+    ) -> Vec<Vec<u32>> {
+        let end = Instant::now() + timeout;
+        let mut got = vec![Vec::new(); lanes];
+        let mut total = 0;
+        let mut buf = [0u8; 2048];
+        while total < count && Instant::now() < end {
+            if let Ok(n) = rx.recv(&mut buf) {
+                assert_eq!(n, PACKET_LEN);
+                let seq = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+                let lane = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
+                got[lane].push(seq);
+                total += 1;
+            }
+        }
+        got
+    }
+
+    #[test]
+    fn pacer_wakes_once_per_tick_whatever_the_stream_count() {
+        const LANES: usize = 20;
+        const TICKS: u32 = 40;
+        const THREADS: usize = 3;
+
+        let (rx, tx) = local_pair().unwrap();
+        // Received while the test runs: the socket buffer would not hold it all.
+        let count = LANES * (TICKS as usize + 1);
+        let receiver =
+            thread::spawn(move || collect_lanes(&rx, LANES, count, Duration::from_secs(20)));
+        let pacer = test_pacer(200, THREADS);
+        let lanes: Vec<_> = (0..LANES).map(|_| pacer.stream(&tx).unwrap()).collect();
+
+        // Start the streams spread over one tick, as unrelated voice connections are.
+        let start = Instant::now();
+        let mut dues = Vec::new();
+        for (i, lane) in lanes.iter().enumerate() {
+            sleep_until(start + TICK * i as u32 / LANES as u32);
+            dues.push(lane.send(&bench_packet(i as u32, 0)));
+        }
+        // Whatever their phase, all of them were put on the one shared grid.
+        for due in &dues {
+            let apart = due.max(&dues[0]).duration_since(*due.min(&dues[0]));
+            assert_eq!(apart.as_nanos() % SPACING.as_nanos(), 0);
+        }
+
+        let before = pacer.stats().wakeups;
+        let t0 = Instant::now();
+        for seq in 1..=TICKS {
+            sleep_until(start + TICK * seq);
+            for (i, lane) in lanes.iter().enumerate() {
+                lane.send(&bench_packet(i as u32, seq));
+            }
+        }
+        let wakeups = pacer.stats().wakeups - before;
+        let ticks = (t0.elapsed().as_nanos() / TICK.as_nanos()) as u64;
+
+        // One wake-up per thread and tick, not one per packet: per-packet wake-ups
+        // would be up to LANES times as many.
+        assert!(
+            wakeups <= THREADS as u64 * (ticks + 3),
+            "{wakeups} wake-ups in {ticks} ticks"
+        );
+        assert!(wakeups >= THREADS as u64 * ticks / 2, "{wakeups} wake-ups");
+
+        // Every stream arrives complete and in order.
+        let got = receiver.join().unwrap();
+        for (i, seqs) in got.iter().enumerate() {
+            assert_eq!(*seqs, (0..=TICKS).collect::<Vec<u32>>(), "stream {i}");
+        }
+        let stats = pacer.stats();
+        assert_eq!(stats.sent, count as u64);
+        assert_eq!(pacer.sent_by_thread().iter().sum::<u64>(), stats.sent);
+        assert_eq!((stats.anchors, stats.dropped), (LANES as u64, 0));
+    }
+
+    #[test]
+    fn pacer_backups_send_when_the_primary_is_stalled() {
+        let (rx, tx) = local_pair().unwrap();
+        let pacer = test_pacer(40, 3);
+        let stream = pacer.stream(&tx).unwrap();
+        pacer.record_lateness(true);
+
+        // Thread 0, which wakes at the tick itself, plays dead (a frozen vCPU).
+        let stall = Duration::from_secs(2);
+        pacer.stall_thread(0, stall);
+        thread::sleep(Duration::from_millis(100));
+        let stalled_at = Instant::now();
+
+        // Ten packets, due over the next 240 ms or so: well within the stall.
+        for seq in 0..10u32 {
+            stream.send(&packet(seq));
+        }
+        let got = collect(&rx, 10, Duration::from_secs(10));
+        let done = stalled_at.elapsed();
+        let seqs: Vec<u32> = got.iter().map(|(seq, _)| *seq).collect();
+        assert_eq!(seqs, (0..10).collect::<Vec<u32>>());
+        assert!(
+            done < stall - Duration::from_millis(100),
+            "took {done:?}: the backups did not cover for the stalled primary"
+        );
+
+        // The backups sent everything, and (typically) within their stagger rather
+        // than a tick later.
+        let by_thread = pacer.sent_by_thread();
+        assert_eq!(by_thread[0], 0, "{by_thread:?}");
+        assert_eq!(by_thread.iter().sum::<u64>(), 10);
+        let late = Summary::of(&pacer.take_lateness());
+        assert_eq!(late.count, 10);
+        assert!(late.p50 < SPACING, "median lateness {:?}", late.p50);
+    }
+
+    #[test]
+    fn pacer_sends_each_packet_once_when_all_threads_catch_up() {
+        const LANES: usize = 16;
+        const PACKETS: u32 = 12;
+        const THREADS: usize = 4;
+
+        let (rx, tx) = local_pair().unwrap();
+        let count = LANES * PACKETS as usize;
+        // Waits for one packet too many, to notice duplicates.
+        let receiver =
+            thread::spawn(move || collect_lanes(&rx, LANES, count + 1, Duration::from_secs(3)));
+        let pacer = test_pacer(20, THREADS);
+        let lanes: Vec<_> = (0..LANES).map(|_| pacer.stream(&tx).unwrap()).collect();
+
+        // Every sender thread is held up while the packets fall due, then all of them
+        // come back within a few milliseconds and race for the same packets.
+        for t in 0..THREADS {
+            pacer.stall_thread(t, Duration::from_millis(500));
+        }
+        thread::sleep(Duration::from_millis(100));
+        for seq in 0..PACKETS {
+            for (i, lane) in lanes.iter().enumerate() {
+                lane.send(&bench_packet(i as u32, seq));
+            }
+        }
+        assert_eq!(pacer.stats().sent, 0);
+
+        let got = receiver.join().unwrap();
+        for (i, seqs) in got.iter().enumerate() {
+            assert_eq!(*seqs, (0..PACKETS).collect::<Vec<u32>>(), "stream {i}");
+        }
+        let stats = pacer.stats();
+        assert_eq!((stats.sent, stats.dropped), (count as u64, 0));
+        assert_eq!(pacer.queued(), 0);
+    }
+
+    #[test]
+    fn pacer_restarts_after_idling() {
+        // With nothing queued for a while the sender threads park; a new packet must
+        // wake them in time.
+        let (rx, tx) = local_pair().unwrap();
+        let pacer = test_pacer(40, 2);
+        let stream = pacer.stream(&tx).unwrap();
+        stream.send(&packet(0));
+        assert_eq!(collect(&rx, 1, Duration::from_secs(10)).len(), 1);
+
+        thread::sleep(Duration::from_millis(1600));
+        let idle = pacer.stats().wakeups;
+        thread::sleep(Duration::from_millis(500));
+        assert!(
+            pacer.stats().wakeups - idle <= 4,
+            "sender threads tick while idle"
+        );
+
+        pacer.record_lateness(true);
+        let due = stream.send(&packet(1));
+        let got = collect(&rx, 1, Duration::from_secs(10));
+        assert_eq!(got.len(), 1);
+        assert!(got[0].1 >= due);
+        // The lateness is logged just after the send.
+        thread::sleep(Duration::from_millis(100));
+        assert!(pacer.take_lateness()[0] < Duration::from_millis(500));
+        assert_eq!(pacer.stats().anchors, 2);
     }
 
     #[test]
