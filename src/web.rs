@@ -178,10 +178,21 @@ fn page(site: &Site, spec: &PageSpec<'_>) -> String {
             ("CSS", spec.css),
         ],
     );
-    let dedications = if site.dedications { MESE_HTML } else { "" };
+    let (dedications, where_shown) = if site.dedications {
+        (
+            MESE_HTML,
+            "Apare în statusul botului și aici, la Dedicații de la mese.",
+        )
+    } else {
+        ("", "Apare în statusul botului.")
+    };
     let body = fill(
         spec.body,
-        &[("INVITE", &invite), ("DEDICATIONS", dedications)],
+        &[
+            ("INVITE", &invite),
+            ("DEDICATIONS", dedications),
+            ("WHERE_SHOWN", where_shown),
+        ],
     );
     let foot = fill(
         FOOT_HTML,

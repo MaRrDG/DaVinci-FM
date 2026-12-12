@@ -35,7 +35,7 @@ pub const GUILD_MAX: usize = 5;
 /// Dedications waiting behind the one on screen, per guild.
 pub const QUEUE_MAX: usize = 5;
 /// How long one dedication stays in the Live message.
-pub const SLOT: Duration = Duration::from_secs(180);
+pub const SLOT: Duration = Duration::from_secs(120);
 /// Two admin removals within this window...
 pub const STRIKE_WINDOW: Duration = Duration::from_secs(3600);
 /// ...keep a guild out of the presence and off the website for this long.
@@ -728,6 +728,10 @@ struct Inner {
     pending: VecDeque<Pending>,
     shown: HashMap<u64, Instant>,
     recent: VecDeque<SiteEntry>,
+    /// The guild whose dedication is in the presence now.
+    on_air: Option<u64>,
+    /// That dedication was withdrawn by its guild and must leave the presence.
+    pulled: bool,
 }
 
 /// Bot-wide dedication bookkeeping: rate limits, admin-removal strikes, the presence
@@ -735,6 +739,8 @@ struct Inner {
 pub struct Board {
     switches: Switches,
     inner: Mutex<Inner>,
+    /// Wakes the presence loop: a dedication is waiting, or the one on air was pulled.
+    news: tokio::sync::Notify,
 }
 
 impl Board {
@@ -742,6 +748,7 @@ impl Board {
         Self {
             switches,
             inner: Mutex::default(),
+            news: tokio::sync::Notify::new(),
         }
     }
 
@@ -807,6 +814,7 @@ impl Board {
                 dedication: dedication.clone(),
                 at: now,
             });
+            self.news.notify_one();
         }
         if self.switches.site {
             inner.recent.push_front(SiteEntry {
@@ -821,9 +829,14 @@ impl Board {
         }
     }
 
-    fn drop_public(inner: &mut Inner, guild: u64) {
+    fn drop_public(&self, inner: &mut Inner, guild: u64) {
         inner.pending.retain(|p| p.guild != guild);
         inner.recent.retain(|e| e.guild != guild);
+        if inner.on_air == Some(guild) {
+            inner.on_air = None;
+            inner.pulled = true;
+            self.news.notify_one();
+        }
     }
 
     /// The guild's admins removed a dedication (turned dedications off while some were up,
@@ -831,7 +844,7 @@ impl Board {
     /// of the presence and off the website for a day. Returns `true` when that happens.
     pub fn strike(&self, guild: u64, now: Instant) -> bool {
         let mut inner = self.lock();
-        Self::drop_public(&mut inner, guild);
+        self.drop_public(&mut inner, guild);
         let strikes = inner.strikes.entry(guild).or_default();
         strikes.retain(|t| now.saturating_duration_since(*t) < STRIKE_WINDOW);
         strikes.push(now);
@@ -846,7 +859,7 @@ impl Board {
 
     /// Dedications were turned off in the guild, or the bot left it: nothing of it stays public.
     pub fn hide_guild(&self, guild: u64) {
-        Self::drop_public(&mut self.lock(), guild);
+        self.drop_public(&mut self.lock(), guild);
     }
 
     /// The next dedication for the global presence, fairly across guilds: the guild whose
@@ -862,7 +875,36 @@ impl Board {
         })?;
         let pending = inner.pending.remove(pick)?;
         inner.shown.insert(pending.guild, now);
+        inner.on_air = Some(pending.guild);
+        inner.pulled = false;
         Some(pending.dedication)
+    }
+
+    /// Whether a dedication waits for the presence (stale ones are dropped first).
+    pub fn has_pending(&self, now: Instant) -> bool {
+        let mut inner = self.lock();
+        inner
+            .pending
+            .retain(|p| now.saturating_duration_since(p.at) < PRESENCE_STALE);
+        !inner.pending.is_empty()
+    }
+
+    /// The presence went back to a house line: nothing of any guild is on air.
+    pub fn off_air(&self) {
+        let mut inner = self.lock();
+        inner.on_air = None;
+        inner.pulled = false;
+    }
+
+    /// Whether the dedication on air was withdrawn since the last call.
+    pub fn take_pulled(&self) -> bool {
+        std::mem::take(&mut self.lock().pulled)
+    }
+
+    /// Resolves when there is news for the presence loop (see [`Self::has_pending`],
+    /// [`Self::take_pulled`]). A notification sent while nobody waits is kept for later.
+    pub async fn news(&self) {
+        self.news.notified().await;
     }
 
     /// The website list, newest first; `None` when the site part is switched off.

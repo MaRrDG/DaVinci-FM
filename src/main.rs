@@ -10,6 +10,7 @@ mod i18n;
 mod jitter;
 mod nowplaying;
 mod player;
+mod presence;
 mod state;
 mod station;
 mod upstream;
@@ -233,9 +234,6 @@ async fn run(config: Arc<Config>) -> ExitCode {
     }
 }
 
-/// How often the bot's status changes: one gateway update per shard per interval.
-const PRESENCE_EVERY: Duration = Duration::from_secs(300);
-
 fn activity(kind: PresenceKind, text: &str) -> ActivityData {
     match kind {
         PresenceKind::Listening => ActivityData::listening(text),
@@ -245,27 +243,34 @@ fn activity(kind: PresenceKind, text: &str) -> ActivityData {
     }
 }
 
-/// Rotates the status through the house lines, never the same twice in a row. A user's
-/// dedication (fixed template, sanitized names) may take a slot, at most every other one.
+/// Drives the bot's status (see `presence`): house lines every 5 minutes, never the same
+/// twice in a row; a user's dedication (fixed template, sanitized names) as soon as it
+/// may, for 2 minutes; at most one change a minute.
 async fn rotate_presence(shard_manager: Arc<ShardManager>, board: Arc<Board>) {
-    let mut line = 0;
-    let mut dedication_last = true;
-    let mut interval = tokio::time::interval(PRESENCE_EVERY);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    interval.tick().await; // the client starts with the first line
+    let mut line = 0; // the client starts with the first line
+    let mut clock = presence::Clock::new(tokio::time::Instant::now().into_std());
     loop {
-        interval.tick().await;
-        let dedication = if dedication_last {
-            None
-        } else {
-            board.take_for_presence(std::time::Instant::now())
-        };
-        dedication_last = dedication.is_some();
-        let next = match dedication {
-            Some(d) => ActivityData::custom(d.presence_text()),
-            None => {
+        let now = tokio::time::Instant::now().into_std();
+        let next = match clock.next(now, board.has_pending(now), board.take_pulled()) {
+            presence::Next::Dedication => match board.take_for_presence(now) {
+                Some(d) => {
+                    clock.shown_dedication(now);
+                    ActivityData::custom(d.presence_text())
+                }
+                None => continue,
+            },
+            presence::Next::House => {
+                clock.shown_house(now);
+                board.off_air();
                 line = i18n::pick_other(i18n::PRESENCE.len(), Some(line), i18n::random());
                 activity(i18n::PRESENCE[line].0, i18n::PRESENCE[line].1)
+            }
+            presence::Next::WaitUntil(at) => {
+                tokio::select! {
+                    () = tokio::time::sleep_until(at.into()) => {}
+                    () = board.news() => {}
+                }
+                continue;
             }
         };
         for runner in shard_manager.runners.lock().await.values() {

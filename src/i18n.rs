@@ -230,7 +230,7 @@ impl Key {
                  `/stop` · oprește muzica și iese din canal. Doar dacă sună nevasta.\n\
                  `/acum` · ce se aude acum. Ca să știi ce ceri la dedicație.\n\
                  `/volum` · volumul pe server, de la 1 la 150. De la șoaptă la nuntă.\n\
-                 `/dedicatie` · o dedicație pentru cineva de pe server: alegi din listă sau scrii tu. Pentru frați, dușmani și cumnați.\n\
+                 `/dedicatie` · o dedicație pentru cineva de pe server, din canalul de voce: alegi din listă sau scrii tu. Una la 2 minute; apare în Live, în statusul botului și pe site. Fără înjurături, fără linkuri, fără reclame. Pentru frați, dușmani și cumnați.\n\
                  `/dedicatii` · pornește sau oprește dedicațiile (Manage Server). Doar pentru patroni.\n\
                  `/ajutor` · meniul ăsta. Pentru cumnatul venit prima oară.",
             ],
