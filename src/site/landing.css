@@ -114,3 +114,17 @@ h2{margin:0;font:400 clamp(1.5rem,5vw,2.2rem)/1.15 "Bungee",Impact,sans-serif}
   .caiet li{grid-template-columns:1fr auto;row-gap:.2rem}
   .caiet .rand{grid-column:1 / -1;grid-row:2}
 }
+
+/* E60 drive-by: a background layer under everything, a pass now and then (script at the end of
+   landing.html). The photo faces left, so a left-to-right pass mirrors it. */
+.e60-road{position:fixed;inset:0;overflow:hidden;z-index:-1;pointer-events:none}
+.e60{position:absolute;left:0;bottom:2vh;width:clamp(240px,32vw,500px);visibility:hidden;will-change:transform}
+.e60-car{position:relative}
+.e60.ltr .e60-car{transform:scaleX(-1)}
+.e60-car img{display:block;width:100%;height:auto;opacity:.55;filter:brightness(1.05) saturate(.95);animation:e60-bump .42s ease-in-out infinite alternate}
+.e60-eye{position:absolute;left:11.6%;top:42.5%;width:4.5%;aspect-ratio:1;border-radius:50%;
+  background:radial-gradient(circle,#fffbe8 0 30%,rgba(255,236,170,.55) 45%,transparent 70%);
+  box-shadow:0 0 18px 6px rgba(255,230,160,.35);animation:e60-eyes 1.6s ease-in-out infinite alternate}
+@keyframes e60-bump{from{transform:translateY(0)}to{transform:translateY(-2px)}}
+@keyframes e60-eyes{from{opacity:.55}to{opacity:1}}
+@media (max-width:420px),(prefers-reduced-motion:reduce){.e60-road{display:none}}

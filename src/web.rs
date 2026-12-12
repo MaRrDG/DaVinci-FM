@@ -113,6 +113,7 @@ const BASE_CSS: &str = include_str!("site/base.css");
 const LANDING_CSS: &str = include_str!("site/landing.css");
 const DOC_CSS: &str = include_str!("site/doc.css");
 const LOGO_JPG: &[u8] = include_bytes!("../assets/logo.jpg");
+const E60_PNG: &[u8] = include_bytes!("../assets/e60.png");
 
 /// Fill `{{KEY}}` placeholders in one pass (inserted values are never re-scanned).
 fn fill(template: &str, vars: &[(&str, &str)]) -> String {
@@ -425,6 +426,18 @@ async fn logo() -> Response {
         .into_response()
 }
 
+async fn e60() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        E60_PNG,
+    )
+        .into_response()
+}
+
 pub fn router(
     stats: Arc<Stats>,
     now: Arc<NowCache>,
@@ -445,6 +458,7 @@ pub fn router(
         .route("/privacy", get(privacy))
         .route("/health", get(health))
         .route("/logo.jpg", get(logo))
+        .route("/e60.png", get(e60))
         .route("/api/now", get(api_now))
         .route("/api/stats", get(api_stats))
         .route("/api/dedications", get(api_dedications))
