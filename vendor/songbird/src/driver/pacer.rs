@@ -293,6 +293,8 @@ pub struct Stats {
     pub dropped: u64,
     /// Sends which failed with an error other than `WouldBlock`.
     pub send_errors: u64,
+    /// Times a sender thread woke up (returned from a sleep).
+    pub wakeups: u64,
 }
 
 struct Item {
@@ -344,6 +346,7 @@ struct Shared {
     overflows: AtomicU64,
     dropped: AtomicU64,
     send_errors: AtomicU64,
+    wakeups: AtomicU64,
 }
 
 /// A pool of pinned sender threads sharing one due-time ordered packet queue.
@@ -375,6 +378,7 @@ impl Pacer {
             overflows: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             send_errors: AtomicU64::new(0),
+            wakeups: AtomicU64::new(0),
         });
         // Constructed first so an early return stops the threads already running.
         let pacer = Self { shared, config };
@@ -420,6 +424,7 @@ impl Pacer {
             overflows: s.overflows.load(Ordering::Relaxed),
             dropped: s.dropped.load(Ordering::Relaxed),
             send_errors: s.send_errors.load(Ordering::Relaxed),
+            wakeups: s.wakeups.load(Ordering::Relaxed),
         }
     }
 
@@ -556,6 +561,7 @@ fn sender_loop(shared: &Shared, cpu: Option<usize>) {
                 t.saturating_duration_since(now).min(MAX_SLEEP)
             });
             thread::sleep(wait);
+            shared.wakeups.fetch_add(1, Ordering::Relaxed);
             continue;
         }
 

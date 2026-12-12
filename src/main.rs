@@ -55,6 +55,17 @@ fn main() -> ExitCode {
         };
     }
 
+    // Diagnostic: what the UDP pacer costs with 1, 10 and 40 simulated streams.
+    if std::env::args().nth(1).as_deref() == Some("--bench-pacer") {
+        return match jitter::parse_bench_secs(std::env::args().nth(2).as_deref()) {
+            Ok(secs) => jitter::run_bench(secs),
+            Err(e) => {
+                eprintln!("usage: davinci-fm --bench-pacer [seconds]: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     let config = match Config::from_env() {
         Ok(c) => Arc::new(c),
         Err(e) => {

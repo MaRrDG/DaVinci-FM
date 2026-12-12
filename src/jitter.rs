@@ -5,6 +5,9 @@
 //! after waking, catching up in a burst when it was held up. Its wake-up lateness is
 //! (a). Each tick it also hands a packet to a real pacer, which sends it to a local
 //! UDP socket; the pacer's send time minus the packet's due time is (b).
+//!
+//! `davinci-fm --bench-pacer [seconds]`: what the pacer itself costs (CPU time, sender
+//! wake-ups) and how punctual it is with 1, 10 and 40 simulated streams.
 
 use std::io::ErrorKind;
 use std::net::UdpSocket;
@@ -186,6 +189,350 @@ fn measure(secs: u64) -> std::io::Result<String> {
          - If (b) is still late, all sender threads were frozen at once: try DFM_PACER_THREADS.\n",
     );
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------------
+// `--bench-pacer`
+// ---------------------------------------------------------------------------------
+
+pub const BENCH_DEFAULT_SECS: u64 = 10;
+/// Simulated concurrent guilds per run.
+const BENCH_STREAMS: [usize; 3] = [1, 10, 40];
+
+/// Parses the optional `[seconds]` argument of `--bench-pacer`.
+pub fn parse_bench_secs(arg: Option<&str>) -> Result<u64, String> {
+    match arg {
+        None => Ok(BENCH_DEFAULT_SECS),
+        some => parse_secs(some),
+    }
+}
+
+pub fn run_bench(secs: u64) -> ExitCode {
+    match bench(secs) {
+        Ok(report) => {
+            print!("{report}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("pacer bench failed: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// CPU time used so far, split the way the OS reports it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct CpuTimes {
+    user: Duration,
+    sys: Duration,
+}
+
+impl CpuTimes {
+    fn since(self, earlier: Self) -> Self {
+        Self {
+            user: self.user.saturating_sub(earlier.user),
+            sys: self.sys.saturating_sub(earlier.sys),
+        }
+    }
+}
+
+/// Parses `utime`/`stime` (fields 14 and 15, in 10 ms clock ticks) and the thread name
+/// out of a Linux `/proc/.../stat` line.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn parse_proc_stat(line: &str) -> Option<(&str, CpuTimes)> {
+    // The name is in parentheses and may itself contain spaces or parentheses.
+    let (open, close) = (line.find('(')?, line.rfind(')')?);
+    let name = line.get(open + 1..close)?;
+    let mut fields = line.get(close + 1..)?.split_ascii_whitespace();
+    // `fields` starts at field 3 (state).
+    let user: u64 = fields.nth(11)?.parse().ok()?;
+    let sys: u64 = fields.next()?.parse().ok()?;
+    // USER_HZ is 100 on every Linux ABI.
+    let ticks = |n: u64| Duration::from_millis(n * 10);
+    Some((
+        name,
+        CpuTimes {
+            user: ticks(user),
+            sys: ticks(sys),
+        },
+    ))
+}
+
+/// CPU time of the whole process.
+#[cfg(target_os = "linux")]
+fn process_cpu() -> Option<CpuTimes> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    parse_proc_stat(&stat).map(|(_, times)| times)
+}
+
+/// CPU time of the pacer's sender threads only (`dfm-pacer-*`), where the OS tells.
+#[cfg(target_os = "linux")]
+fn pacer_threads_cpu() -> Option<CpuTimes> {
+    let mut total = CpuTimes::default();
+    for task in std::fs::read_dir("/proc/self/task").ok()?.flatten() {
+        let Ok(stat) = std::fs::read_to_string(task.path().join("stat")) else {
+            continue; // the thread just exited
+        };
+        if let Some((name, times)) = parse_proc_stat(&stat) {
+            if name.starts_with("dfm-pacer") {
+                total.user += times.user;
+                total.sys += times.sys;
+            }
+        }
+    }
+    Some(total)
+}
+
+/// CPU time of the whole process.
+#[cfg(windows)]
+fn process_cpu() -> Option<CpuTimes> {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn GetProcessTimes(
+            process: *mut c_void,
+            creation: *mut FileTime,
+            exit: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
+    }
+
+    let (mut creation, mut exit) = (FileTime::default(), FileTime::default());
+    let (mut kernel, mut user) = (FileTime::default(), FileTime::default());
+    // SAFETY: the pseudo handle of the current process is always valid and the four
+    // out-pointers point at live, writable FILETIME-layout structs.
+    let ok = unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    // A FILETIME counts 100 ns units.
+    let time =
+        |t: &FileTime| Duration::from_nanos(((u64::from(t.high) << 32) | u64::from(t.low)) * 100);
+    (ok != 0).then(|| CpuTimes {
+        user: time(&user),
+        sys: time(&kernel),
+    })
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn process_cpu() -> Option<CpuTimes> {
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn pacer_threads_cpu() -> Option<CpuTimes> {
+    None
+}
+
+fn sleep_until(t: Instant) {
+    thread::sleep(t.saturating_duration_since(Instant::now()));
+}
+
+/// First four bytes: sequence number; next four: stream index (both big-endian).
+fn bench_packet(stream: u32, seq: u32) -> [u8; PACKET_LEN] {
+    let mut p = packet(seq);
+    p[4..8].copy_from_slice(&stream.to_be_bytes());
+    p
+}
+
+/// Drains `socket` every few milliseconds until `stop` is set, checking the order of
+/// each stream's packets separately. Polling keeps the receiver's own wake-ups (which
+/// are part of the measured process) the same whatever the pacer does.
+fn bench_receive(socket: &UdpSocket, streams: usize, stop: &AtomicBool) -> Received {
+    let mut seen = Received::default();
+    let mut last: Vec<Option<u32>> = vec![None; streams];
+    let mut buf = [0u8; 2048];
+    loop {
+        let stopping = stop.load(Ordering::Relaxed);
+        while let Ok(n) = socket.recv(&mut buf) {
+            if n < 8 {
+                continue;
+            }
+            let seq = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+            let stream = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
+            let Some(last) = last.get_mut(stream) else {
+                continue;
+            };
+            seen.packets += 1;
+            if last.is_some_and(|l| seq <= l) {
+                seen.out_of_order += 1;
+            }
+            *last = Some(last.map_or(seq, |l| l.max(seq)));
+        }
+        if stopping {
+            return seen;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// One line of the bench table.
+#[derive(Clone, Copy, Debug, Default)]
+struct BenchRow {
+    streams: usize,
+    elapsed: Duration,
+    cpu: Option<CpuTimes>,
+    pacer_cpu: Option<CpuTimes>,
+    wakeups: u64,
+    sent: u64,
+    received: Received,
+    lateness: Summary,
+}
+
+/// Runs `streams` simulated voice connections through a fresh pacer for `secs` seconds.
+///
+/// One producer thread plays every mixer: once per 20 ms it hands each stream its next
+/// packet. The streams were started a fraction of a tick apart, the way independent
+/// voice connections are, so their packets fall due at different moments of the tick
+/// unless the pacer itself aligns them.
+fn bench_one(streams: usize, secs: u64, config: &pacer::Config) -> std::io::Result<BenchRow> {
+    let rx = UdpSocket::bind("127.0.0.1:0")?;
+    rx.set_nonblocking(true)?;
+    let addr = rx.local_addr()?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let receiver = {
+        let stop = stop.clone();
+        thread::Builder::new()
+            .name("bench-rx".into())
+            .spawn(move || bench_receive(&rx, streams, &stop))?
+    };
+
+    let pacer = Pacer::start(config.clone())?;
+    let mut lanes = Vec::with_capacity(streams);
+    for _ in 0..streams {
+        let tx = UdpSocket::bind("127.0.0.1:0")?;
+        tx.connect(addr)?;
+        lanes.push(pacer.stream(&tx)?);
+    }
+
+    // Start (anchor) the streams spread over one tick.
+    let start = Instant::now();
+    for (i, lane) in lanes.iter().enumerate() {
+        sleep_until(start + TICK * i as u32 / streams as u32);
+        lane.send(&bench_packet(i as u32, 0));
+    }
+
+    // Measure only once the pacer is past its start-up delay and sending steadily.
+    let warmup = (config.delay.as_millis() / TICK.as_millis()) as u32 + 10;
+    let measured = (secs * 1000 / TICK.as_millis() as u64) as u32;
+    let produce = |seq: u32| {
+        sleep_until(start + TICK * seq);
+        for (i, lane) in lanes.iter().enumerate() {
+            lane.send(&bench_packet(i as u32, seq));
+        }
+    };
+    (1..warmup).for_each(produce);
+    pacer.record_lateness(true);
+    let (t0, cpu0, pacer_cpu0, stats0) = (
+        Instant::now(),
+        process_cpu(),
+        pacer_threads_cpu(),
+        pacer.stats(),
+    );
+    (warmup..warmup + measured).for_each(produce);
+    let elapsed = t0.elapsed();
+    let cpu = process_cpu().zip(cpu0).map(|(now, then)| now.since(then));
+    let pacer_cpu = pacer_threads_cpu()
+        .zip(pacer_cpu0)
+        .map(|(now, then)| now.since(then));
+    let stats = pacer.stats();
+    pacer.record_lateness(false);
+    let lateness = Summary::of(&pacer.take_lateness());
+
+    // Let the pacer flush what is still queued, then stop the receiver.
+    let flush_until = Instant::now() + config.delay + pacer::BACKLOG_SLACK + TICK * 10;
+    while pacer.queued() > 0 && Instant::now() < flush_until {
+        thread::sleep(TICK);
+    }
+    thread::sleep(Duration::from_millis(100));
+    stop.store(true, Ordering::Relaxed);
+    let received = receiver.join().unwrap_or_default();
+
+    Ok(BenchRow {
+        streams,
+        elapsed,
+        cpu,
+        pacer_cpu,
+        wakeups: stats.wakeups - stats0.wakeups,
+        sent: stats.sent - stats0.sent,
+        received,
+        lateness,
+    })
+}
+
+fn bench(secs: u64) -> std::io::Result<String> {
+    let config = pacer::config().clone();
+    let cores = thread::available_parallelism().map_or(1, usize::from);
+    println!(
+        "DaVinci FM pacer bench: {} runs of {secs} s ({} streams), please wait...",
+        BENCH_STREAMS.len(),
+        BENCH_STREAMS.map(|n| n.to_string()).join(", "),
+    );
+
+    let mut out = format!(
+        "\nhost: {cores} cores available to this process\n\
+         pacer: delay {} ms, {} sender threads, pinned to CPUs: {}\n\n\
+         {:>7}{:>10}{:>10}{:>11}{:>11}{:>10}{:>8}{:>10}{:>10}{:>10}\n",
+        config.delay.as_millis(),
+        config.threads,
+        config.cpu_list(),
+        "streams",
+        "user ms/s",
+        "sys ms/s",
+        "pacer ms/s",
+        "wakeups/s",
+        "sent",
+        "ooo",
+        "late p50",
+        "p99",
+        "max",
+    );
+    for streams in BENCH_STREAMS {
+        out.push_str(&bench_row(&bench_one(streams, secs, &config)?));
+    }
+    out.push_str(
+        "\nuser/sys ms/s: CPU time of this whole process per second of wall time (10 ms/s = 1 % of\n\
+         one core). It includes the simulated mixers and the local receiver, which wake 50 and\n\
+         200 times a second whatever the stream count.\n\
+         pacer ms/s: CPU time of the dfm-pacer-* threads alone (Linux only).\n\
+         wakeups/s: times a sender thread returned from a sleep. sent: packets sent while measuring.\n\
+         ooo: packets the receiver got out of order within their stream (whole run).\n\
+         late: the moment a packet was sent minus the moment it was due.\n",
+    );
+    Ok(out)
+}
+
+fn bench_row(r: &BenchRow) -> String {
+    let secs = r.elapsed.as_secs_f64().max(f64::EPSILON);
+    let per_sec = |d: Duration| format!("{:.2}", d.as_secs_f64() * 1000.0 / secs);
+    let na = || "n/a".to_owned();
+    format!(
+        "{:>7}{:>10}{:>10}{:>11}{:>11.0}{:>10}{:>8}{:>10}{:>10}{:>10}\n",
+        r.streams,
+        r.cpu.map_or_else(na, |c| per_sec(c.user)),
+        r.cpu.map_or_else(na, |c| per_sec(c.sys)),
+        r.pacer_cpu.map_or_else(na, |c| per_sec(c.user + c.sys)),
+        r.wakeups as f64 / secs,
+        r.sent,
+        r.received.out_of_order,
+        ms(r.lateness.p50),
+        ms(r.lateness.p99),
+        ms(r.lateness.max),
+    )
 }
 
 fn row(label: &str, s: &Summary) -> String {
@@ -520,5 +867,19 @@ mod tests {
         assert_eq!(parse_secs(Some("10")), Ok(10));
         assert!(parse_secs(Some("0")).is_err());
         assert!(parse_secs(Some("abc")).is_err());
+    }
+
+    #[test]
+    fn parses_proc_stat_cpu_times() {
+        // Fields 14 and 15 are utime and stime in 10 ms ticks; the name may hold ") ".
+        let line = "1234 (dfm-pacer) 0) S 1 1 1 0 -1 4194560 100 0 0 0 250 75 0 0 20 0 9 0";
+        let (name, times) = parse_proc_stat(line).unwrap();
+        assert_eq!(name, "dfm-pacer) 0");
+        assert_eq!(times.user, Duration::from_millis(2500));
+        assert_eq!(times.sys, Duration::from_millis(750));
+        assert_eq!(parse_proc_stat("1 (x) S 1 2"), None);
+        assert_eq!(parse_bench_secs(None), Ok(BENCH_DEFAULT_SECS));
+        assert_eq!(parse_bench_secs(Some("3")), Ok(3));
+        assert!(parse_bench_secs(Some("0")).is_err());
     }
 }
