@@ -27,7 +27,9 @@ songbird = { version = "0.6.1", default-features = false, features = [
     "tungstenite",
 ] }
 # songbird requests no codecs by default: MP3 must be enabled here (same 0.5 line songbird uses).
-symphonia = { version = "0.5.5", default-features = false, features = ["mp3"] }
+# `opt-simd` switches symphonia-core's FFT/IMDCT to the SIMD rustfft (runtime CPU detection, no
+# baseline change). The MP3 decoder does not use that FFT today, so it is free but also idle.
+symphonia = { version = "0.5.5", default-features = false, features = ["mp3", "opt-simd"] }
 # Same 0.12 line songbird uses, so the client can be handed to songbird's HttpRequest.
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
@@ -46,7 +48,10 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
 songbird = { path = "vendor/songbird" }
 
 [profile.release]
-opt-level = "s"
+# Measured on the decode path: 3 instead of "s" makes MP3 decoding about 43 %
+# and resampling 26 % cheaper; binary size does not matter here. No `target-cpu` is set: the
+# binary runs on any x86-64, and x86-64-v2 measured no faster.
+opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
