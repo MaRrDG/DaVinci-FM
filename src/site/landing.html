@@ -117,6 +117,7 @@ var busy=false,last=-1;
 function pick(){var i;do{i=Math.floor(Math.random()*CARS.length)}while(i===last&&CARS.length>1);last=i;return CARS[i]}
 function pass(){
 if(busy||document.hidden)return;busy=true;
+if(!leuReady){leuReady=true;(new Image()).src="/leu.jpg"}
 var c=pick();img.src=c.src;eye.style.left=c.eye[0]+"%";eye.style.top=c.eye[1]+"%";
 car.style.setProperty("--size",c.size);
 function go(){
@@ -133,13 +134,11 @@ else if(Math.random()<.4)setTimeout(pass,1500+Math.random()*8500);
 later();
 
 /* Click on the car: a fistful of lei and the line every wedding knows. */
-var NOTES=[["1","LEU","#9bbf6a"],["5","LEI","#b58ab8"],["10","LEI","#d9826b"],["50","LEI","#e0c063"],["100","LEI","#7fb3c9"],["200","LEI","#d8b98a"],["500","LEI","#8fa6c4"]];
-var lastTip=0;
+var lastTip=0,leuReady=false;
 function tip(x,y){
 var now=Date.now();if(now-lastTip<700)return;lastTip=now;
 for(var i=0;i<26;i++){
-var n=NOTES[Math.floor(Math.random()*NOTES.length)],b=document.createElement("b");
-b.className="leu";b.style.background=n[2];b.innerHTML="<em>"+n[0]+"</em><small>"+n[1]+"</small>";
+var b=document.createElement("img");b.src="/leu.jpg";b.alt="";b.className="leu";
 b.style.left=x+"px";b.style.top=y+"px";document.body.appendChild(b);
 var ang=-Math.PI/2+(Math.random()-.5)*2.2,sp=180+Math.random()*320,dx=Math.cos(ang)*sp,dy=Math.sin(ang)*sp,
 fall=innerHeight-y+120,rot=(Math.random()-.5)*1080,t=1600+Math.random()*1200;

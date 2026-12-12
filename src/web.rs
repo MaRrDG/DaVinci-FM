@@ -116,6 +116,7 @@ const LOGO_JPG: &[u8] = include_bytes!("../assets/logo.jpg");
 const E60_PNG: &[u8] = include_bytes!("../assets/e60.png");
 const E39_PNG: &[u8] = include_bytes!("../assets/e39.png");
 const GOLF4_PNG: &[u8] = include_bytes!("../assets/golf4.png");
+const LEU_JPG: &[u8] = include_bytes!("../assets/leu.jpg");
 
 /// Fill `{{KEY}}` placeholders in one pass (inserted values are never re-scanned).
 fn fill(template: &str, vars: &[(&str, &str)]) -> String {
@@ -428,11 +429,11 @@ async fn logo() -> Response {
         .into_response()
 }
 
-/// The background cars on the landing page (static PNGs, cached for good).
-fn png(bytes: &'static [u8]) -> Response {
+/// Static pictures of the landing page (cars, the leu note), cached for good.
+fn picture(kind: &'static str, bytes: &'static [u8]) -> Response {
     (
         [
-            (header::CONTENT_TYPE, "image/png"),
+            (header::CONTENT_TYPE, kind),
             (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
@@ -442,15 +443,19 @@ fn png(bytes: &'static [u8]) -> Response {
 }
 
 async fn e60() -> Response {
-    png(E60_PNG)
+    picture("image/png", E60_PNG)
 }
 
 async fn e39() -> Response {
-    png(E39_PNG)
+    picture("image/png", E39_PNG)
 }
 
 async fn golf4() -> Response {
-    png(GOLF4_PNG)
+    picture("image/png", GOLF4_PNG)
+}
+
+async fn leu() -> Response {
+    picture("image/jpeg", LEU_JPG)
 }
 
 pub fn router(
@@ -476,6 +481,7 @@ pub fn router(
         .route("/e60.png", get(e60))
         .route("/e39.png", get(e39))
         .route("/golf4.png", get(golf4))
+        .route("/leu.jpg", get(leu))
         .route("/api/now", get(api_now))
         .route("/api/stats", get(api_stats))
         .route("/api/dedications", get(api_dedications))
