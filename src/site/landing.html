@@ -102,8 +102,8 @@ if(mic)get("/api/dedications",mese)}
 tick();setInterval(tick,20000)})();
 </script>
 <script>
-/* Cars in the background: an E60, an E39 or a Golf 4 drives past now and then (first one maybe
-   soon after load, then every 25-90 s, sometimes a skip), never the same car twice in a row.
+/* Cars in the background: an E60, an E39 or a Golf 4 drives past often (the first one
+   2-6 s after load, then every 9-25 s, rarely a skip), never the same car twice in a row.
    All three photos face left: a right-to-left pass shows them as they are, left-to-right mirrors
    them (.ltr). Click a car: lei fly and the godson tips the godfather.
    ?car=now (or ?e60=now) forces a pass at once, for checking. */
@@ -128,9 +128,9 @@ car.style.visibility="visible";
 var a=car.animate([{transform:"translateX("+from+"px)"},{transform:"translateX("+to+"px)"}],{duration:ms,easing:"linear"});
 a.onfinish=a.oncancel=function(){car.style.visibility="hidden";busy=false}}
 if(img.complete&&img.naturalWidth)go();else{img.onload=function(){img.onload=null;go()};img.onerror=function(){busy=false}}}
-function later(){setTimeout(function(){if(Math.random()<.8)pass();later()},25000+Math.random()*65000)}
+function later(){setTimeout(function(){if(Math.random()<.9)pass();later()},9000+Math.random()*16000)}
 if(/[?&](car|e60)=now\b/.test(location.search))setTimeout(pass,300);
-else if(Math.random()<.4)setTimeout(pass,1500+Math.random()*8500);
+else setTimeout(pass,2000+Math.random()*4000);
 later();
 
 /* Click on the car: a fistful of lei and the line every wedding knows. */
