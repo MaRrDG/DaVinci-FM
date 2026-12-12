@@ -290,7 +290,7 @@ async fn now(
     defer(ctx, cmd).await?;
     match player.now(guild_id).await {
         Some(song) => {
-            let embed = now_playing_embed(Some(song.as_deref().unwrap_or("încă nu știu melodia")));
+            let embed = now_playing_embed(song.as_deref());
             cmd.edit_response(&ctx.http, EditInteractionResponse::new().embed(embed))
                 .await
                 .map(|_| ())

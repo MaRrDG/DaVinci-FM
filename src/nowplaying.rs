@@ -66,6 +66,11 @@ const BRANDING: &[&str] = &[
 
 /// Remove station branding; `None` if nothing meaningful is left.
 fn strip_branding(title: &str) -> Option<String> {
+    // Station slogans ("Iarna Manelelor ... by radiotequila.ro", "Asculti Doar HITURI! -
+    // wWw.RadioTequila.Ro") are not song titles: the Manele stream never publishes songs.
+    if title.to_ascii_lowercase().contains("tequila") {
+        return None;
+    }
     let mut s = title.to_owned();
     for pat in BRANDING {
         // ASCII lowercasing keeps byte offsets identical to the original string.
@@ -219,7 +224,12 @@ mod tests {
     fn strips_station_branding() {
         assert_eq!(
             parse_currentsong("Iarna Manelelor ... by radiotequila.ro").as_deref(),
-            Some("Iarna Manelelor")
+            None,
+            "station slogans are not songs"
+        );
+        assert_eq!(
+            parse_currentsong("Asculti Doar HITURI! - wWw.RadioTequila.Ro").as_deref(),
+            None
         );
         assert_eq!(
             parse_currentsong("Florin Salam - Tequila Sunrise").as_deref(),
@@ -227,10 +237,7 @@ mod tests {
             "anything still naming the source is hidden"
         );
         assert_eq!(parse_currentsong("www.RadioTequila.ro"), None);
-        assert_eq!(
-            parse_currentsong("Radio Tequila - Live"),
-            Some("Live".to_owned())
-        );
+        assert_eq!(parse_currentsong("Radio Tequila - Live"), None);
         assert_eq!(
             parse_currentsong("Akcent - Dragoste de inchiriat").as_deref(),
             Some("Akcent - Dragoste de inchiriat")

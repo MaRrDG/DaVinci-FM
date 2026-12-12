@@ -37,7 +37,7 @@
 
 <section class="onair" aria-labelledby="onair-h">
 <div class="onair-bar"><span class="live"><i></i>Live</span><h2 id="onair-h">Acum la radio</h2></div>
-<p class="song" id="song" aria-live="polite">Se încarcă melodia…</p>
+<p class="song" id="song" aria-live="polite">Manele non-stop · LIVE</p>
 </section>
 
 <section class="menu" aria-labelledby="menu-h">
@@ -65,6 +65,6 @@
 </main>
 <script>
 (function(){var el=document.getElementById("song");
-function tick(){fetch("/api/now",{cache:"no-store"}).then(function(r){return r.ok?r.json():null}).then(function(j){if(j){el.textContent=j.song||"Între melodii. Revine imediat."}}).catch(function(){})}
+function tick(){fetch("/api/now",{cache:"no-store"}).then(function(r){return r.ok?r.json():null}).then(function(j){if(j){el.textContent=j.song||"Manele non-stop · LIVE"}}).catch(function(){})}
 tick();setInterval(tick,20000)})();
 </script>

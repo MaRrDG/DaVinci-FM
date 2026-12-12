@@ -586,7 +586,10 @@ impl Player {
 pub fn now_playing_embed(song: Option<&str>) -> CreateEmbed {
     CreateEmbed::new()
         .title("DaVinci FM · Live")
-        .description(format!("Acum: {}", song.unwrap_or("se încarcă melodia…")))
+        .description(match song {
+            Some(s) => format!("Acum: {s}"),
+            None => "Manele non-stop · LIVE".to_owned(),
+        })
         .colour(Colour::new(0xF39C12))
         .footer(CreateEmbedFooter::new("/now · /stop"))
 }
