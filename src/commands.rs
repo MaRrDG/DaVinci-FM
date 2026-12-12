@@ -695,7 +695,6 @@ mod tests {
             "`/ajutor`",
             "`/volum`",
             "`/dedicatie`",
-            "`/dedicatie stare:on/off`",
         ] {
             assert!(menu.contains(cmd), "{cmd} missing");
         }

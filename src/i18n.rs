@@ -233,7 +233,6 @@ impl Key {
                  `/acum` · ce se aude acum. Ca să știi ce ceri la dedicație.\n\
                  `/volum` · volumul pe server, de la 1 la 150. De la șoaptă la nuntă.\n\
                  `/dedicatie` · o dedicație pentru cineva de pe server, din canalul de voce: alegi din listă sau scrii tu. Una la 2 minute; apare în Live, în statusul botului și pe site. Fără înjurături, fără linkuri, fără reclame. Pentru frați, dușmani și cumnați.\n\
-                 `/dedicatie stare:on/off` · pornește sau oprește dedicațiile (Manage Server). Doar pentru patroni.\n\
                  `/ajutor` · meniul ăsta. Pentru cumnatul venit prima oară.",
             ],
             HelpBill => &["Nota de plată: 0 lei. Bacșișul se dă în respect."],
