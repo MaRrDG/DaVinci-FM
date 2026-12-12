@@ -26,14 +26,14 @@ songbird = { version = "0.6.1", default-features = false, features = [
     "serenity",
     "tungstenite",
 ] }
-# songbird requests no codecs by default: MP3 must be enabled here (same 0.5 line songbird uses).
-# `opt-simd` switches symphonia-core's FFT/IMDCT to the SIMD rustfft (runtime CPU detection, no
-# baseline change). The MP3 decoder does not use that FFT today, so it is free but also idle.
-symphonia = { version = "0.5.5", default-features = false, features = ["mp3", "opt-simd"] }
-# Same 0.12 line songbird uses, so the client can be handed to songbird's HttpRequest.
+# The hub decodes the station's MP3 itself (same 0.5 line songbird uses).
+symphonia = { version = "0.5.5", default-features = false, features = ["mp3"] }
+# 44.1 -> 48 kHz in the hub; the version songbird already uses for its own resampling.
+rubato = "0.16"
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1"
@@ -42,6 +42,9 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
     "fmt",
     "ansi",
 ] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 
 # songbird 0.6.1 plus the UDP pacer patch, see vendor/SONGBIRD_PATCH.md.
 [patch.crates-io]

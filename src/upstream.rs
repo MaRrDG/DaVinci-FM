@@ -1,0 +1,546 @@
+//! The real hub source: HTTP MP3 stream -> PCM -> 48 kHz stereo -> 20 ms Opus frames.
+//!
+//! Everything here runs once for the whole bot, however many guilds are listening.
+
+use std::io::Read;
+use std::sync::Arc;
+
+use rubato::{FftFixedInOut, Resampler};
+use serenity::async_trait;
+use songbird::driver::opus::{Application, Bitrate, Channels, Encoder as OpusEncoder, SoftClip};
+use symphonia::core::audio::SampleBuffer;
+use symphonia::core::codecs::DecoderOptions;
+use symphonia::core::errors::Error as SymphError;
+use symphonia::core::formats::FormatOptions;
+use symphonia::core::io::{MediaSourceStream, ReadOnlySource};
+use symphonia::core::meta::MetadataOptions;
+use symphonia::core::probe::Hint;
+use tokio::sync::mpsc;
+use tracing::{debug, info, warn};
+
+use crate::hub::{Frame, Sink, Source, FRAME_SAMPLES, SAMPLE_RATE};
+use crate::station;
+
+/// Interleaved stereo samples in one 20 ms frame.
+const FRAME_LEN: usize = FRAME_SAMPLES * 2;
+/// Largest Opus packet for one 20 ms frame.
+const MAX_OPUS_PACKET: usize = 1275;
+
+pub const DEFAULT_OPUS_BITRATE: u32 = 96_000;
+pub const MIN_OPUS_BITRATE: u32 = 16_000;
+pub const MAX_OPUS_BITRATE: u32 = 256_000;
+pub const DEFAULT_OPUS_COMPLEXITY: u8 = 10;
+
+/// Opus encoder settings (`DFM_OPUS_BITRATE`, `DFM_OPUS_COMPLEXITY`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpusSettings {
+    /// Bits per second.
+    pub bitrate: u32,
+    /// 0 (cheapest) to 10 (best).
+    pub complexity: u8,
+}
+
+impl Default for OpusSettings {
+    fn default() -> Self {
+        Self {
+            bitrate: DEFAULT_OPUS_BITRATE,
+            complexity: DEFAULT_OPUS_COMPLEXITY,
+        }
+    }
+}
+
+/// Converts decoded audio of any rate, mono or stereo, to 48 kHz stereo.
+///
+/// 44.1 kHz is resampled with rubato's synchronous FFT resampler (the same family
+/// songbird uses for its own inputs): the ratio is the exact fraction 160/147, so there
+/// is no drift and no pitch change.
+pub struct Converter {
+    rate: u32,
+    resampler: Option<FftFixedInOut<f32>>,
+    pending: [Vec<f32>; 2],
+    scratch: [Vec<f32>; 2],
+}
+
+impl Converter {
+    pub fn new(rate: u32) -> Result<Self, String> {
+        let resampler = if rate == SAMPLE_RATE {
+            None
+        } else {
+            // About 20 ms per block; rubato rounds it to a whole number of ratio periods
+            // (882 -> 960 frames for 44.1 kHz).
+            let block = (rate as usize / 50).max(1);
+            Some(
+                FftFixedInOut::<f32>::new(rate as usize, SAMPLE_RATE as usize, block, 2)
+                    .map_err(|e| format!("resampler for {rate} Hz: {e}"))?,
+            )
+        };
+        let out = resampler.as_ref().map_or(0, Resampler::output_frames_max);
+        Ok(Self {
+            rate,
+            resampler,
+            pending: [Vec::new(), Vec::new()],
+            scratch: [vec![0.0; out], vec![0.0; out]],
+        })
+    }
+
+    pub fn rate(&self) -> u32 {
+        self.rate
+    }
+
+    /// Appends the converted audio for `samples` (interleaved, `channels` wide) to `out`
+    /// as interleaved stereo.
+    pub fn push(&mut self, samples: &[f32], channels: usize, out: &mut Vec<f32>) {
+        let channels = channels.max(1);
+        let Some(resampler) = self.resampler.as_mut() else {
+            for f in samples.chunks_exact(channels) {
+                out.push(f[0]);
+                out.push(f[channels.min(2) - 1]);
+            }
+            return;
+        };
+        for f in samples.chunks_exact(channels) {
+            self.pending[0].push(f[0]);
+            self.pending[1].push(f[channels.min(2) - 1]);
+        }
+        let mut pos = 0;
+        loop {
+            let need = resampler.input_frames_next();
+            if self.pending[0].len() - pos < need {
+                break;
+            }
+            let input = [
+                &self.pending[0][pos..pos + need],
+                &self.pending[1][pos..pos + need],
+            ];
+            match resampler.process_into_buffer(&input, &mut self.scratch, None) {
+                Ok((_, produced)) => {
+                    for i in 0..produced {
+                        out.push(self.scratch[0][i]);
+                        out.push(self.scratch[1][i]);
+                    }
+                }
+                Err(e) => warn!(error = %e, "resampler failed, dropping a block"),
+            }
+            pos += need;
+        }
+        self.pending[0].drain(..pos);
+        self.pending[1].drain(..pos);
+    }
+}
+
+/// Decodes an MP3 byte stream, calling `on_pcm` with 48 kHz interleaved stereo.
+/// Returns when the stream ends, fails, or `on_pcm` returns `false`.
+pub fn decode_mp3(
+    reader: impl Read + Send + Sync + 'static,
+    mut on_pcm: impl FnMut(&[f32]) -> bool,
+) -> Result<(), String> {
+    let stream = MediaSourceStream::new(Box::new(ReadOnlySource::new(reader)), Default::default());
+    let mut hint = Hint::new();
+    hint.with_extension("mp3").mime_type("audio/mpeg");
+    let mut format = symphonia::default::get_probe()
+        .format(
+            &hint,
+            stream,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|e| format!("not an MP3 stream: {e}"))?
+        .format;
+    let track = format.default_track().ok_or("no audio track")?;
+    let track_id = track.id;
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .map_err(|e| format!("no decoder: {e}"))?;
+
+    let mut converter: Option<Converter> = None;
+    let mut samples: Option<SampleBuffer<f32>> = None;
+    let mut pcm = Vec::with_capacity(FRAME_LEN * 4);
+    let mut bad_packets = 0u32;
+    loop {
+        let packet = match format.next_packet() {
+            Ok(p) => p,
+            Err(SymphError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                return Err("stream ended".to_owned())
+            }
+            Err(e) => return Err(format!("read: {e}")),
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        let decoded = match decoder.decode(&packet) {
+            Ok(d) => d,
+            // A damaged frame: skip it, unless nothing decodes any more.
+            Err(SymphError::DecodeError(e)) => {
+                bad_packets += 1;
+                if bad_packets > 50 {
+                    return Err(format!("decode: {e}"));
+                }
+                continue;
+            }
+            Err(e) => return Err(format!("decode: {e}")),
+        };
+        bad_packets = 0;
+        let spec = *decoded.spec();
+        let channels = spec.channels.count();
+        if converter.as_ref().map(Converter::rate) != Some(spec.rate) {
+            info!(rate = spec.rate, channels, "upstream audio format");
+            converter = Some(Converter::new(spec.rate)?);
+        }
+        let buf = match samples.as_mut() {
+            Some(b) if b.capacity() >= decoded.capacity() * channels => b,
+            _ => samples.insert(SampleBuffer::new(decoded.capacity() as u64, spec)),
+        };
+        buf.copy_interleaved_ref(decoded);
+        pcm.clear();
+        if let Some(c) = converter.as_mut() {
+            c.push(buf.samples(), channels, &mut pcm);
+        }
+        if !pcm.is_empty() && !on_pcm(&pcm) {
+            return Ok(());
+        }
+    }
+}
+
+/// Cuts 48 kHz stereo PCM into 20 ms frames and encodes each once with Opus.
+pub struct Encoder {
+    opus: OpusEncoder,
+    clip: SoftClip,
+    pending: Vec<f32>,
+    packet: Box<[u8; MAX_OPUS_PACKET]>,
+}
+
+impl Encoder {
+    pub fn new(settings: OpusSettings) -> Result<Self, String> {
+        let mut opus = OpusEncoder::new(SAMPLE_RATE, Channels::Stereo, Application::Audio)
+            .map_err(|e| format!("opus encoder: {e}"))?;
+        opus.set_bitrate(Bitrate::Bits(settings.bitrate as i32))
+            .map_err(|e| format!("opus bitrate: {e}"))?;
+        opus.set_complexity(i32::from(settings.complexity))
+            .map_err(|e| format!("opus complexity: {e}"))?;
+        Ok(Self {
+            opus,
+            clip: SoftClip::new(Channels::Stereo),
+            pending: Vec::with_capacity(FRAME_LEN * 4),
+            packet: Box::new([0; MAX_OPUS_PACKET]),
+        })
+    }
+
+    /// Feeds interleaved stereo PCM of any length; `emit` gets every finished frame.
+    /// Returns `false` once `emit` did (stop).
+    pub fn push(&mut self, pcm: &[f32], mut emit: impl FnMut(Frame) -> bool) -> bool {
+        self.pending.extend_from_slice(pcm);
+        let mut pos = 0;
+        let mut go_on = true;
+        while go_on && self.pending.len() - pos >= FRAME_LEN {
+            let frame = &mut self.pending[pos..pos + FRAME_LEN];
+            pos += FRAME_LEN;
+            // MP3 decoding and resampling can overshoot full scale a little.
+            self.clip.apply(frame);
+            match self.opus.encode_float(frame, &mut self.packet[..]) {
+                Ok(len) => go_on = emit(Arc::from(&self.packet[..len])),
+                Err(e) => warn!(error = %e, "opus encode failed, dropping a frame"),
+            }
+        }
+        self.pending.drain(..pos);
+        go_on
+    }
+}
+
+/// `Read` over network chunks handed in through a channel (blocking; decode thread only).
+struct ChannelReader {
+    rx: mpsc::Receiver<Vec<u8>>,
+    chunk: Vec<u8>,
+    pos: usize,
+}
+
+impl Read for ChannelReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        while self.pos >= self.chunk.len() {
+            match self.rx.blocking_recv() {
+                Some(chunk) => {
+                    self.chunk = chunk;
+                    self.pos = 0;
+                }
+                None => return Ok(0),
+            }
+        }
+        let n = buf.len().min(self.chunk.len() - self.pos);
+        buf[..n].copy_from_slice(&self.chunk[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+/// The station's HTTP stream.
+pub struct HttpMp3 {
+    client: reqwest::Client,
+    opus: OpusSettings,
+}
+
+impl HttpMp3 {
+    pub fn new(client: reqwest::Client, opus: OpusSettings) -> Self {
+        Self { client, opus }
+    }
+}
+
+#[async_trait]
+impl Source for HttpMp3 {
+    async fn run(&self, mirror: usize, mut sink: Sink) -> Result<(), String> {
+        let url = station::mirror(mirror);
+        let mut response = self
+            .client
+            .get(url)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| format!("connect: {e}"))?;
+        debug!(url, "upstream connected");
+
+        // Decoding is blocking CPU work: it gets its own thread, fed through a channel.
+        // Dropping this future (hub going idle) closes the channel, which ends the thread.
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
+        let opus = self.opus;
+        let decode = tokio::task::spawn_blocking(move || {
+            let mut encoder = Encoder::new(opus)?;
+            let reader = ChannelReader {
+                rx,
+                chunk: Vec::new(),
+                pos: 0,
+            };
+            decode_mp3(reader, |pcm| encoder.push(pcm, |frame| sink.send(frame)))
+        });
+        let network = loop {
+            match response.chunk().await {
+                Ok(Some(bytes)) => {
+                    if tx.send(bytes.to_vec()).await.is_err() {
+                        break Ok(()); // the decoder stopped; its result says why
+                    }
+                }
+                Ok(None) => break Err("stream ended".to_owned()),
+                Err(e) => break Err(format!("read: {e}")),
+            }
+        };
+        drop(tx);
+        let decoded = decode.await.map_err(|e| format!("decode task: {e}"))?;
+        match (network, decoded) {
+            (Err(e), _) | (Ok(()), Err(e)) => Err(e),
+            (Ok(()), Ok(())) => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use songbird::driver::opus::Decoder as OpusDecoder;
+    use std::f32::consts::TAU;
+
+    /// `secs` of a stereo sine at `rate`, interleaved (right channel at half amplitude).
+    fn sine(freq: f32, rate: u32, secs: f32) -> Vec<f32> {
+        let n = (rate as f32 * secs) as usize;
+        (0..n)
+            .flat_map(|i| {
+                let s = (TAU * freq * i as f32 / rate as f32).sin() * 0.5;
+                [s, s * 0.5]
+            })
+            .collect()
+    }
+
+    /// Frequency of the left channel, from its rising zero crossings.
+    fn frequency(stereo: &[f32], rate: u32) -> f32 {
+        let left: Vec<f32> = stereo.chunks_exact(2).map(|f| f[0]).collect();
+        let crossings: Vec<f32> = left
+            .windows(2)
+            .enumerate()
+            .filter(|(_, w)| w[0] < 0.0 && w[1] >= 0.0)
+            .map(|(i, w)| i as f32 + w[0] / (w[0] - w[1]))
+            .collect();
+        let span = crossings[crossings.len() - 1] - crossings[0];
+        (crossings.len() - 1) as f32 * rate as f32 / span
+    }
+
+    fn peak(samples: impl Iterator<Item = f32>) -> f32 {
+        samples.fold(0.0, |m, s| m.max(s.abs()))
+    }
+
+    #[test]
+    fn resampling_keeps_pitch_speed_and_level() {
+        let input = sine(1000.0, 44_100, 4.0);
+        let mut conv = Converter::new(44_100).unwrap();
+        let mut out = Vec::new();
+        // Fed in MP3-frame sized pieces, like the decoder does.
+        for piece in input.chunks(1152 * 2) {
+            conv.push(piece, 2, &mut out);
+        }
+        // Speed: 160/147 output frames per input frame (less what is still buffered).
+        let frames = out.len() / 2;
+        let expected = 4 * 48_000;
+        assert!(
+            frames <= expected && frames + 2000 > expected,
+            "{frames} frames out"
+        );
+        assert_eq!(frames % 960, 0, "whole 20 ms blocks");
+        // Pitch: still 1 kHz once played at 48 kHz (skip the filter's start-up).
+        let steady = &out[9600..];
+        let f = frequency(steady, 48_000);
+        assert!((f - 1000.0).abs() < 0.5, "pitch moved to {f} Hz");
+        // Level: unchanged on both channels, no overshoot.
+        let left = peak(steady.chunks_exact(2).map(|f| f[0]));
+        let right = peak(steady.chunks_exact(2).map(|f| f[1]));
+        assert!((left - 0.5).abs() < 0.01, "left peak {left}");
+        assert!((right - 0.25).abs() < 0.01, "right peak {right}");
+    }
+
+    #[test]
+    fn converter_passes_48k_through_and_duplicates_mono() {
+        let mut conv = Converter::new(48_000).unwrap();
+        let mut out = Vec::new();
+        conv.push(&[0.1, 0.2, 0.3, 0.4], 2, &mut out);
+        assert_eq!(out, [0.1, 0.2, 0.3, 0.4]);
+        out.clear();
+        conv.push(&[0.5, -0.5], 1, &mut out);
+        assert_eq!(out, [0.5, 0.5, -0.5, -0.5]);
+
+        let mut conv = Converter::new(22_050).unwrap();
+        let mono: Vec<f32> = sine(440.0, 22_050, 1.0)
+            .chunks_exact(2)
+            .map(|f| f[0])
+            .collect();
+        out.clear();
+        conv.push(&mono, 1, &mut out);
+        let f = frequency(&out[4800..], 48_000);
+        assert!((f - 440.0).abs() < 1.0, "pitch moved to {f} Hz");
+    }
+
+    #[test]
+    fn encoder_makes_20ms_opus_frames_that_decode_to_the_same_tone() {
+        let mut encoder = Encoder::new(OpusSettings::default()).unwrap();
+        let pcm = sine(1000.0, 48_000, 2.0);
+        let mut frames: Vec<Frame> = Vec::new();
+        // Awkward piece sizes: frames must still come out whole.
+        for piece in pcm.chunks(1000) {
+            assert!(encoder.push(piece, |f| {
+                frames.push(f);
+                true
+            }));
+        }
+        assert_eq!(frames.len(), 100, "2 s = 100 frames");
+
+        let mut decoder = OpusDecoder::new(48_000, Channels::Stereo).unwrap();
+        let mut out = Vec::new();
+        let mut buf = vec![0.0f32; FRAME_LEN];
+        let mut bytes = 0;
+        for frame in &frames {
+            bytes += frame.len();
+            // What songbird checks before passing a frame through untouched.
+            let samples = songbird::driver::opus::packet::get_nb_samples(frame, 48_000).unwrap();
+            assert_eq!(samples, FRAME_SAMPLES);
+            let n = decoder.decode_float(&frame[..], &mut buf, false).unwrap();
+            assert_eq!(n, FRAME_SAMPLES);
+            out.extend_from_slice(&buf);
+        }
+        let f = frequency(&out[9600..], 48_000);
+        assert!((f - 1000.0).abs() < 1.0, "pitch moved to {f} Hz");
+        let level = peak(out[9600..].chunks_exact(2).map(|f| f[0]));
+        assert!((level - 0.5).abs() < 0.05, "level {level}");
+        // A pure tone needs far less than the 96 kbps budget; it must never exceed it much.
+        let kbps = bytes as f32 * 8.0 / 2.0 / 1000.0;
+        assert!(kbps < 110.0, "{kbps} kbps");
+    }
+
+    #[test]
+    fn encoder_stops_when_told_and_never_clips() {
+        let mut encoder = Encoder::new(OpusSettings::default()).unwrap();
+        // Twice full scale: must be limited, not wrapped or hard-clipped into a square.
+        let loud: Vec<f32> = sine(440.0, 48_000, 1.0).iter().map(|s| s * 4.0).collect();
+        let mut frames = Vec::new();
+        encoder.push(&loud, |f| {
+            frames.push(f);
+            true
+        });
+        let mut decoder = OpusDecoder::new(48_000, Channels::Stereo).unwrap();
+        let mut buf = vec![0.0f32; FRAME_LEN];
+        for frame in &frames {
+            decoder.decode_float(&frame[..], &mut buf, false).unwrap();
+            assert!(peak(buf.iter().copied()) < 1.2);
+        }
+
+        let mut calls = 0;
+        let go_on = encoder.push(&sine(440.0, 48_000, 1.0), |_| {
+            calls += 1;
+            false
+        });
+        assert!(!go_on);
+        assert_eq!(calls, 1, "stops at the first refusal");
+    }
+
+    /// Hits the real mirrors: the hub source must deliver valid 20 ms Opus frames carrying
+    /// 48 kHz stereo audio, at one second of audio per second of wall time once the
+    /// server's connect burst is over.
+    /// Run with `cargo test -- --ignored --nocapture`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore]
+    async fn live_hub_source_decodes_every_mirror_at_real_time() {
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+
+        const LISTEN: Duration = Duration::from_secs(16);
+        const SETTLE: Duration = Duration::from_secs(5);
+
+        let client = crate::player::http_client().unwrap();
+        for (idx, url) in station::MIRRORS.iter().enumerate() {
+            let source = HttpMp3::new(client.clone(), OpusSettings::default());
+            let got: Arc<Mutex<Vec<(Instant, Frame)>>> = Arc::default();
+            let sink = {
+                let got = got.clone();
+                Sink::new(move |frame| {
+                    got.lock().unwrap().push((Instant::now(), frame));
+                    true
+                })
+            };
+            let started = Instant::now();
+            let ended = tokio::time::timeout(LISTEN, source.run(idx, sink)).await;
+            assert!(ended.is_err(), "{url}: stream ended early: {ended:?}");
+            let end = Instant::now();
+            let got = std::mem::take(&mut *got.lock().unwrap());
+            assert!(!got.is_empty(), "{url}: no audio");
+
+            // Rate after the burst: frames which arrived in the last part of the run.
+            let from = started + SETTLE;
+            let late = got.iter().filter(|(at, _)| *at >= from).count();
+            let rate = (late * FRAME_SAMPLES) as f64 / (end - from).as_secs_f64();
+            let total_secs = (got.len() * FRAME_SAMPLES) as f64 / 48_000.0;
+            let burst = total_secs - (end - got[0].0).as_secs_f64();
+
+            // Every frame is a 20 ms stereo Opus frame; decode them all and check the PCM.
+            let mut decoder = OpusDecoder::new(48_000, Channels::Stereo).unwrap();
+            let mut buf = vec![0.0f32; FRAME_LEN];
+            let (mut energy, mut top, mut bytes) = (0.0f64, 0.0f32, 0usize);
+            for (_, frame) in &got {
+                bytes += frame.len();
+                let samples =
+                    songbird::driver::opus::packet::get_nb_samples(frame, 48_000).unwrap();
+                assert_eq!(samples, FRAME_SAMPLES, "{url}: not a 20 ms frame");
+                let n = decoder.decode_float(&frame[..], &mut buf, false).unwrap();
+                assert_eq!(n, FRAME_SAMPLES);
+                assert!(buf.iter().all(|s| s.is_finite()));
+                top = top.max(peak(buf.iter().copied()));
+                energy += buf.iter().map(|s| f64::from(*s).powi(2)).sum::<f64>();
+            }
+            let rms = (energy / (got.len() * FRAME_LEN) as f64).sqrt();
+            println!(
+                "{url}: {} frames ({total_secs:.1} s of audio) in {:.1} s, connect burst {burst:.1} s, \
+                 then {rate:.0} frames/s of 48 kHz stereo; {:.0} kbps Opus, rms {rms:.3}, peak {top:.2}",
+                got.len(),
+                (end - started).as_secs_f64(),
+                bytes as f64 * 8.0 / total_secs / 1000.0,
+            );
+            assert!(
+                (46_000.0..50_000.0).contains(&rate),
+                "{url}: {rate:.0} frames/s, expected about 48000"
+            );
+            assert!(rms > 0.005, "{url}: silence (rms {rms})");
+            assert!(top < 1.3, "{url}: clipping (peak {top})");
+        }
+    }
+}

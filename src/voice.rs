@@ -56,9 +56,133 @@ pub fn cooldown_remaining(
     (elapsed < cooldown).then(|| cooldown - elapsed)
 }
 
+pub const MIN_VOLUME: u16 = 1;
+pub const MAX_VOLUME: u16 = 150;
+
+/// A `/volume` level in percent, if it is within bounds.
+pub fn parse_volume(level: i64) -> Option<u16> {
+    u16::try_from(level)
+        .ok()
+        .filter(|v| (MIN_VOLUME..=MAX_VOLUME).contains(v))
+}
+
+/// Songbird track volume for a percent level (out-of-range values are clamped).
+pub fn volume_factor(level: u16) -> f32 {
+    f32::from(level.clamp(MIN_VOLUME, MAX_VOLUME)) / 100.0
+}
+
+/// Whether to rejoin a voice channel the bot was playing in before a restart.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Resume {
+    Rejoin,
+    /// Do not rejoin; forget the session. The reason is for the log.
+    Forget(&'static str),
+}
+
+/// `humans` is the cached count of non-bot members in the channel (`None`: unknown).
+pub fn resume_decision(channel_is_voice: bool, can_join: bool, humans: Option<usize>) -> Resume {
+    if !channel_is_voice {
+        Resume::Forget("the voice channel is gone")
+    } else if !can_join {
+        Resume::Forget("missing Connect/Speak permission")
+    } else {
+        match humans {
+            Some(n) if n > 0 => Resume::Rejoin,
+            Some(_) => Resume::Forget("nobody is listening"),
+            None => Resume::Forget("voice states unknown"),
+        }
+    }
+}
+
+/// What to do with the "server-muted, leave soon" timer after the bot's voice state changed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum MuteTimer {
+    Start,
+    Cancel,
+    Nothing,
+}
+
+/// `server_muted` is the bot's own `mute` flag (muted by a moderator, not self-mute).
+/// A channel move while muted changes nothing: the timer keeps running.
+pub fn mute_timer_action(server_muted: bool, timer_running: bool) -> MuteTimer {
+    match (server_muted, timer_running) {
+        (true, false) => MuteTimer::Start,
+        (false, true) => MuteTimer::Cancel,
+        _ => MuteTimer::Nothing,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volume_bounds() {
+        assert_eq!(parse_volume(1), Some(1));
+        assert_eq!(parse_volume(100), Some(100));
+        assert_eq!(parse_volume(150), Some(150));
+        for bad in [0, -1, 151, 1000, i64::MAX, i64::MIN] {
+            assert_eq!(parse_volume(bad), None, "{bad}");
+        }
+        assert!((volume_factor(100) - 1.0).abs() < f32::EPSILON);
+        assert!((volume_factor(1) - 0.01).abs() < 1e-6);
+        assert!((volume_factor(150) - 1.5).abs() < 1e-6);
+        assert!((volume_factor(9999) - 1.5).abs() < 1e-6);
+        assert!((volume_factor(0) - 0.01).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rejoin_only_when_someone_is_listening() {
+        assert_eq!(resume_decision(true, true, Some(1)), Resume::Rejoin);
+        assert_eq!(resume_decision(true, true, Some(12)), Resume::Rejoin);
+        assert!(matches!(
+            resume_decision(true, true, Some(0)),
+            Resume::Forget(_)
+        ));
+        assert!(matches!(
+            resume_decision(true, true, None),
+            Resume::Forget(_)
+        ));
+        assert!(matches!(
+            resume_decision(false, true, Some(3)),
+            Resume::Forget(_)
+        ));
+        assert!(matches!(
+            resume_decision(true, false, Some(3)),
+            Resume::Forget(_)
+        ));
+    }
+
+    #[test]
+    fn mute_timer_decisions() {
+        // Muted by a moderator: the two-minute timer starts once.
+        assert_eq!(mute_timer_action(true, false), MuteTimer::Start);
+        assert_eq!(mute_timer_action(true, true), MuteTimer::Nothing);
+        // Unmuted before the deadline: cancelled.
+        assert_eq!(mute_timer_action(false, true), MuteTimer::Cancel);
+        assert_eq!(mute_timer_action(false, false), MuteTimer::Nothing);
+        // Mute, move to another channel still muted, then unmute.
+        let mut running = false;
+        let mut log = Vec::new();
+        for muted in [true, true, true, false] {
+            let action = mute_timer_action(muted, running);
+            running = match action {
+                MuteTimer::Start => true,
+                MuteTimer::Cancel => false,
+                MuteTimer::Nothing => running,
+            };
+            log.push(action);
+        }
+        assert_eq!(
+            log,
+            [
+                MuteTimer::Start,
+                MuteTimer::Nothing,
+                MuteTimer::Nothing,
+                MuteTimer::Cancel
+            ]
+        );
+    }
 
     fn o(user_id: u64, channel_id: Option<u64>, is_bot: Option<bool>) -> Occupant {
         Occupant {

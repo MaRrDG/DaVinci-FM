@@ -3,8 +3,8 @@
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use axum::extract::State;
 use axum::http::{header, StatusCode};
@@ -13,6 +13,7 @@ use axum::routing::get;
 use axum::Router;
 
 use crate::config::{Config, INVITE_URL};
+use crate::dedication::SiteEntry;
 use crate::nowplaying::{api_now_body, NowCache};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -20,6 +21,34 @@ const TERMS_MD: &str = include_str!("../docs/terms.md");
 const PRIVACY_MD: &str = include_str!("../docs/privacy.md");
 const CONTACT_PLACEHOLDER: &str = "CONTACT_PLACEHOLDER";
 const DEFAULT_CONTACT: &str = "Contact: see the bot's Discord profile";
+/// How long `/api/stats` and `/api/dedications` answers are reused.
+const LIVE_TTL: Duration = Duration::from_secs(5);
+
+/// What the website shows about the running bot. Absent in `WEB_ONLY` mode.
+pub trait Live: Send + Sync {
+    /// Non-bot members in the bot's voice channels.
+    fn listeners(&self) -> usize;
+    /// Recent dedications, newest first; `None` when they are not shown on the site.
+    fn dedications(&self) -> Option<Vec<SiteEntry>>;
+}
+
+/// A JSON body kept for [`LIVE_TTL`], so page polls do not reach the bot's state each time.
+#[derive(Default)]
+struct Cached(Mutex<Option<(Instant, String)>>);
+
+impl Cached {
+    fn get(&self, fresh: impl FnOnce() -> String) -> String {
+        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match slot.as_ref() {
+            Some((at, body)) if at.elapsed() < LIVE_TTL => body.clone(),
+            _ => {
+                let body = fresh();
+                *slot = Some((Instant::now(), body.clone()));
+                body
+            }
+        }
+    }
+}
 
 /// Counters shared between the bot and the HTTP server.
 #[derive(Default)]
@@ -42,6 +71,9 @@ struct AppState {
     stats: Arc<Stats>,
     now: Arc<NowCache>,
     pages: Arc<Pages>,
+    live: Option<Arc<dyn Live>>,
+    stats_json: Arc<Cached>,
+    dedications_json: Arc<Cached>,
 }
 
 fn escape_html(s: &str) -> String {
@@ -75,6 +107,7 @@ pub fn render_markdown(md: &str, contact: Option<&str>) -> String {
 const HEAD_HTML: &str = include_str!("site/head.html");
 const FOOT_HTML: &str = include_str!("site/foot.html");
 const LANDING_HTML: &str = include_str!("site/landing.html");
+const MESE_HTML: &str = include_str!("site/mese.html");
 const DOC_HTML: &str = include_str!("site/doc.html");
 const BASE_CSS: &str = include_str!("site/base.css");
 const LANDING_CSS: &str = include_str!("site/landing.css");
@@ -118,12 +151,22 @@ struct PageSpec<'a> {
     path: &'a str,
     css: &'a str,
     body: &'a str,
+    /// Show the contact line in the footer (legal pages only, never the landing page).
+    contact: bool,
 }
 
 fn page(site: &Site, spec: &PageSpec<'_>) -> String {
     let invite = escape_html(INVITE_URL);
     let site_url = escape_html(&site.url);
-    let contact = escape_html(&site.contact);
+    let contact = if spec.contact {
+        format!(
+            "<p>{}</p>
+",
+            escape_html(&site.contact)
+        )
+    } else {
+        String::new()
+    };
     let head = fill(
         HEAD_HTML,
         &[
@@ -135,8 +178,15 @@ fn page(site: &Site, spec: &PageSpec<'_>) -> String {
             ("CSS", spec.css),
         ],
     );
-    let body = fill(spec.body, &[("INVITE", &invite)]);
-    let foot = fill(FOOT_HTML, &[("INVITE", &invite), ("CONTACT", &contact)]);
+    let dedications = if site.dedications { MESE_HTML } else { "" };
+    let body = fill(
+        spec.body,
+        &[("INVITE", &invite), ("DEDICATIONS", dedications)],
+    );
+    let foot = fill(
+        FOOT_HTML,
+        &[("INVITE", &invite), ("CONTACT_LINE", &contact)],
+    );
     format!("{head}{body}{foot}")
 }
 
@@ -145,6 +195,8 @@ pub struct Site {
     pub url: String,
     /// Contact line (already defaulted when unset).
     pub contact: String,
+    /// Show the "Dedicații de la mese" section on the landing page.
+    pub dedications: bool,
 }
 
 impl Site {
@@ -152,7 +204,13 @@ impl Site {
         Self {
             url: site_url.trim_end_matches('/').to_owned(),
             contact: contact.unwrap_or(DEFAULT_CONTACT).to_owned(),
+            dedications: true,
         }
+    }
+
+    pub fn dedications(mut self, show: bool) -> Self {
+        self.dedications = show;
+        self
     }
 }
 
@@ -175,6 +233,7 @@ impl Pages {
                     path,
                     css: &doc_css,
                     body: &body,
+                    contact: true,
                 },
             )
         };
@@ -188,6 +247,7 @@ impl Pages {
                     path: "/",
                     css: &landing_css,
                     body: LANDING_HTML,
+                    contact: false,
                 },
             ),
             terms: doc("DaVinci FM · Terms of Service", "/terms", TERMS_MD),
@@ -207,6 +267,7 @@ impl Pages {
                             "<h1>404</h1><p>Pagina asta nu există, barosane. <a href=\"/\">Înapoi în club</a></p>",
                         )],
                     ),
+                    contact: false,
                 },
             ),
         }
@@ -284,6 +345,63 @@ async fn api_now(State(state): State<AppState>) -> Response {
         .into_response()
 }
 
+/// `/api/stats` body. Without a bot in this process (`WEB_ONLY`) every number is null
+/// and the page hides the line.
+pub fn stats_body(live: Option<(usize, usize, usize)>) -> String {
+    match live {
+        Some((servers, playing, listeners)) => {
+            serde_json::json!({"servers": servers, "playing": playing, "listeners": listeners})
+        }
+        None => serde_json::json!({"servers": null, "playing": null, "listeners": null}),
+    }
+    .to_string()
+}
+
+/// `/api/dedications` body: newest first. Only what a [`SiteEntry`] holds can get here:
+/// table number, sanitized names and a preset line.
+pub fn dedications_body(entries: &[SiteEntry]) -> String {
+    let list: Vec<serde_json::Value> = entries
+        .iter()
+        .map(|e| {
+            serde_json::json!({
+                "table": e.table, "from": e.from, "to": e.to, "line": e.line, "at": e.at,
+            })
+        })
+        .collect();
+    serde_json::Value::Array(list).to_string()
+}
+
+fn json(body: String) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "public, max-age=5"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+async fn api_stats(State(state): State<AppState>) -> Response {
+    json(state.stats_json.get(|| {
+        stats_body(state.live.as_ref().map(|live| {
+            (
+                state.stats.guilds.load(Ordering::Relaxed),
+                state.stats.playing.load(Ordering::Relaxed),
+                live.listeners(),
+            )
+        }))
+    }))
+}
+
+async fn api_dedications(State(state): State<AppState>) -> Response {
+    json(state.dedications_json.get(|| {
+        let entries = state.live.as_ref().and_then(|live| live.dedications());
+        dedications_body(&entries.unwrap_or_default())
+    }))
+}
+
 async fn logo() -> Response {
     (
         [
@@ -296,11 +414,19 @@ async fn logo() -> Response {
         .into_response()
 }
 
-pub fn router(stats: Arc<Stats>, now: Arc<NowCache>, site: &Site) -> Router {
+pub fn router(
+    stats: Arc<Stats>,
+    now: Arc<NowCache>,
+    site: &Site,
+    live: Option<Arc<dyn Live>>,
+) -> Router {
     let state = AppState {
         stats,
         now,
         pages: Arc::new(Pages::render(site)),
+        live,
+        stats_json: Arc::default(),
+        dedications_json: Arc::default(),
     };
     Router::new()
         .route("/", get(index))
@@ -309,14 +435,23 @@ pub fn router(stats: Arc<Stats>, now: Arc<NowCache>, site: &Site) -> Router {
         .route("/health", get(health))
         .route("/logo.jpg", get(logo))
         .route("/api/now", get(api_now))
+        .route("/api/stats", get(api_stats))
+        .route("/api/dedications", get(api_dedications))
         .fallback(not_found)
         .with_state(state)
 }
 
 /// Bind and serve forever. Errors are logged; the bot keeps running without the site.
-pub async fn serve(config: &Config, stats: Arc<Stats>, now: Arc<NowCache>) {
-    let site = Site::new(&config.site_url, config.contact.as_deref());
-    let app = router(stats, now, &site);
+pub async fn serve(
+    config: &Config,
+    stats: Arc<Stats>,
+    now: Arc<NowCache>,
+    live: Option<Arc<dyn Live>>,
+) {
+    // The dedications section needs a bot in this process and both switches on.
+    let show = live.is_some() && config.dedications.enabled && config.dedications.site;
+    let site = Site::new(&config.site_url, config.contact.as_deref()).dedications(show);
+    let app = router(stats, now, &site, live);
     let listener = match tokio::net::TcpListener::bind(&config.http_bind).await {
         Ok(l) => l,
         Err(e) => {
@@ -372,6 +507,8 @@ pub fn healthcheck(bind: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dedication::{self, Board, Dedication, Switches};
+    use crate::i18n;
 
     fn test_now() -> Arc<NowCache> {
         Arc::new(NowCache::new(reqwest::Client::new()))
@@ -412,7 +549,6 @@ mod tests {
         for p in [&pages.terms, &pages.privacy, &pages.index] {
             assert!(p.starts_with("<!DOCTYPE html>"));
             assert!(p.contains("<h1>") || p.contains("<h1 "));
-            assert!(p.contains("ops@example.com"));
             assert!(!p.contains(CONTACT_PLACEHOLDER));
             assert!(!p.contains("{{"), "unfilled placeholder");
             assert!(
@@ -421,6 +557,16 @@ mod tests {
             assert!(p.contains("rel=\"icon\" type=\"image/jpeg\" href=\"/logo.jpg\""));
             assert!(p.contains("href=\"/terms\"") && p.contains("href=\"/privacy\""));
             assert!(p.contains("Făcut cu valoare în România"));
+        }
+        // The contact is shown on the legal pages only.
+        for p in [&pages.terms, &pages.privacy] {
+            assert!(p.contains("ops@example.com"));
+        }
+        for p in [&pages.index, &pages.not_found] {
+            assert!(
+                !p.contains("ops@example.com"),
+                "contact outside legal pages"
+            );
         }
         // The source station is named only in the Terms of Service.
         for p in [&pages.privacy, &pages.index, &pages.not_found] {
@@ -442,7 +588,7 @@ mod tests {
         assert!(pages.index.contains(&escape_html(INVITE_URL)));
         assert!(pages.index.contains("Adaugă pe server"));
         assert!(pages.index.contains("prefers-reduced-motion"));
-        for cmd in ["/radio", "/stop", "/now", "/help"] {
+        for cmd in ["/radio", "/stop", "/now", "/help", "/volum", "/dedicatie"] {
             assert!(
                 pages.index.contains(&format!("<code>{cmd}</code>")),
                 "{cmd}"
@@ -457,8 +603,10 @@ mod tests {
             .privacy
             .contains("Contact: see the bot&#39;s Discord profile"));
         assert!(pages
-            .index
+            .terms
             .contains("Contact: see the bot&#39;s Discord profile"));
+        assert!(!pages.index.contains("Contact:"));
+        assert!(!pages.not_found.contains("Contact:"));
     }
 
     #[test]
@@ -507,6 +655,7 @@ mod tests {
             stats.clone(),
             test_now(),
             &Site::new("http://localhost", None),
+            None,
         );
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
@@ -521,6 +670,199 @@ mod tests {
             .await
             .unwrap();
         assert!(after, "200 once ready");
+    }
+
+    struct FakeLive {
+        listeners: usize,
+        board: Board,
+    }
+
+    impl FakeLive {
+        fn new(switches: Switches) -> Self {
+            Self {
+                listeners: 17,
+                board: Board::new(switches),
+            }
+        }
+
+        fn accept(&self, guild: u64, from: &str, to: &str, text: Option<&str>, unix: u64) {
+            let text = text.map(|t| dedication::filter_text(t).unwrap());
+            let d = Dedication::new(from, to, &i18n::PRESETS[0], text);
+            // Unique user per call: the rate limit is not what these tests are about.
+            self.board
+                .accept(guild, unix, &d.public, std::time::Instant::now(), unix);
+        }
+
+        fn demo() -> Self {
+            let live = Self::new(Switches::default());
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            for (i, (from, to)) in [
+                ("Costel", "Florinel"),
+                ("Bombardieru", "Ionuț"),
+                ("Mario", "Sorinel"),
+            ]
+            .iter()
+            .enumerate()
+            {
+                live.accept(i as u64 + 1, from, to, None, now - 600 + i as u64 * 290);
+            }
+            live
+        }
+    }
+
+    impl Live for FakeLive {
+        fn listeners(&self) -> usize {
+            self.listeners
+        }
+        fn dedications(&self) -> Option<Vec<SiteEntry>> {
+            self.board.site()
+        }
+    }
+
+    #[test]
+    fn stats_json_shape() {
+        let v: serde_json::Value = serde_json::from_str(&stats_body(Some((3, 2, 17)))).unwrap();
+        assert_eq!(
+            (&v["servers"], &v["playing"], &v["listeners"]),
+            (&3.into(), &2.into(), &17.into())
+        );
+        assert_eq!(v.as_object().map(|o| o.len()), Some(3));
+        // WEB_ONLY: no bot in this process, the page hides the line.
+        let v: serde_json::Value = serde_json::from_str(&stats_body(None)).unwrap();
+        assert!(v["servers"].is_null() && v["playing"].is_null() && v["listeners"].is_null());
+        assert_eq!(v.as_object().map(|o| o.len()), Some(3));
+    }
+
+    #[test]
+    fn dedications_json_is_newest_first_with_safe_fields_only() {
+        let live = FakeLive::new(Switches::default());
+        live.accept(111, "Mario", "Sorinel", Some("textul meu liber"), 1_000);
+        live.accept(
+            222,
+            "<script>alert(1)</script>",
+            "@everyone \"x\"",
+            None,
+            2_000,
+        );
+        let body = dedications_body(&live.dedications().unwrap());
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let list = v.as_array().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0]["at"], 2_000, "newest first");
+        assert_eq!(list[1]["from"], "Mario");
+        assert_eq!(list[1]["to"], "Sorinel");
+        assert_eq!(list[1]["line"], i18n::PRESETS[0].ro);
+        assert_eq!(list[1]["table"], dedication::table_number(111));
+        for entry in list {
+            let fields: Vec<&str> = entry
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(fields, ["at", "from", "line", "table", "to"]);
+            let table = entry["table"].as_u64().unwrap();
+            assert!((1..=40).contains(&table));
+        }
+        // Free text never leaves the guild; markup, mentions and ids never get out.
+        assert!(!body.contains("textul meu liber"));
+        for bad in ["<", ">", "@", "\\\"", "111", "222"] {
+            assert!(!body.contains(bad), "{bad} in {body}");
+        }
+    }
+
+    #[test]
+    fn dedications_can_be_switched_off() {
+        for switches in [
+            Switches {
+                site: false,
+                ..Switches::default()
+            },
+            Switches {
+                enabled: false,
+                ..Switches::default()
+            },
+        ] {
+            let live = FakeLive::new(switches);
+            live.accept(1, "Mario", "Sorinel", None, 1_000);
+            assert_eq!(
+                dedications_body(&live.dedications().unwrap_or_default()),
+                "[]"
+            );
+        }
+        let shown = Pages::render(&Site::new("https://x.example", None));
+        assert!(
+            shown.index.contains("id=\"mese\"") && shown.index.contains("Dedicații de la mese")
+        );
+        assert!(shown
+            .index
+            .contains("Nicio dedicație încă. Lăutarul își acordă vioara."));
+        let hidden = Pages::render(&Site::new("https://x.example", None).dedications(false));
+        assert!(!hidden.index.contains("id=\"mese\"") && !hidden.index.contains("de la mese"));
+        assert!(!hidden.index.contains("{{"));
+    }
+
+    #[test]
+    fn page_script_inserts_text_never_markup() {
+        let page = Pages::render(&Site::new("https://x.example", None)).index;
+        let script = page.split("<script>").nth(1).unwrap();
+        assert!(!script.contains("innerHTML") && !script.contains("insertAdjacentHTML"));
+        assert!(script.contains("textContent") && script.contains("createTextNode"));
+        assert!(script.contains("/api/stats") && script.contains("/api/dedications"));
+        assert_eq!(
+            script.matches("setInterval").count(),
+            1,
+            "one timer for all polls"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_endpoints_answer_with_and_without_a_bot() {
+        async fn start(live: Option<Arc<dyn Live>>, stats: Arc<Stats>) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let app = router(
+                stats,
+                test_now(),
+                &Site::new("http://localhost", None),
+                live,
+            );
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            addr
+        }
+        async fn get(addr: &str, path: &str) -> serde_json::Value {
+            let text = reqwest::get(format!("http://{addr}{path}"))
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            serde_json::from_str(&text).unwrap()
+        }
+        let stats = Arc::new(Stats::default());
+        stats.guilds.store(4, Ordering::Relaxed);
+        stats.playing.store(2, Ordering::Relaxed);
+        let with_bot = start(Some(Arc::new(FakeLive::demo())), stats.clone()).await;
+        let v = get(&with_bot, "/api/stats").await;
+        assert_eq!(
+            v,
+            serde_json::json!({"servers": 4, "playing": 2, "listeners": 17})
+        );
+        let v = get(&with_bot, "/api/dedications").await;
+        assert_eq!(v.as_array().map(Vec::len), Some(3));
+        assert_eq!(v[0]["from"], "Mario");
+
+        let web_only = start(None, stats).await;
+        let v = get(&web_only, "/api/stats").await;
+        assert!(v["playing"].is_null());
+        assert_eq!(
+            get(&web_only, "/api/dedications").await,
+            serde_json::json!([])
+        );
     }
 
     /// Dev preview of the site: `PREVIEW_SECS=120 cargo test preview_site -- --ignored`,
@@ -540,6 +882,7 @@ mod tests {
             stats,
             Arc::new(NowCache::new(crate::player::http_client().unwrap())),
             &Site::new("http://127.0.0.1:18080", None),
+            Some(Arc::new(FakeLive::demo())),
         );
         let _ = tokio::time::timeout(Duration::from_secs(secs), axum::serve(listener, app)).await;
     }

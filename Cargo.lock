@@ -564,6 +564,8 @@ dependencies = [
  "axum",
  "pulldown-cmark",
  "reqwest",
+ "rubato",
+ "serde",
  "serde_json",
  "serenity",
  "songbird",
@@ -3413,7 +3415,6 @@ dependencies = [
  "bytemuck",
  "lazy_static",
  "log",
- "rustfft",
 ]
 
 [[package]]

@@ -38,8 +38,9 @@
 <section class="onair" aria-labelledby="onair-h">
 <div class="onair-bar"><span class="live"><i></i>Live</span><h2 id="onair-h">Acum la radio</h2></div>
 <p class="song" id="song" aria-live="polite">Manele non-stop · LIVE</p>
+<p class="crowd" id="crowd" hidden></p>
 </section>
-
+{{DEDICATIONS}}
 <section class="menu" aria-labelledby="menu-h">
 <h2 id="menu-h"><span class="metal">Meniu VIP</span></h2>
 <p class="menu-sub">Se comandă cu slash, direct pe chat.</p>
@@ -47,6 +48,8 @@
 <div><dt><code>/radio</code></dt><dd>Gratis. Valoare inestimabilă.</dd></div>
 <div><dt><code>/stop</code></dt><dd>Doar dacă sună nevasta.</dd></div>
 <div><dt><code>/now</code></dt><dd>Ca să știi ce ceri la dedicație.</dd></div>
+<div><dt><code>/volum</code></dt><dd>Până bat vecinii în țeavă.</dd></div>
+<div><dt><code>/dedicatie</code></dt><dd>Pentru cine știi tu. Se citește la microfon.</dd></div>
 <div><dt><code>/help</code></dt><dd>Pentru cumnatul venit prima oară.</dd></div>
 </dl>
 <p class="bill">Nota de plată: 0 lei. Bacșișul se dă în respect.</p>
@@ -64,7 +67,33 @@
 </section>
 </main>
 <script>
-(function(){var el=document.getElementById("song");
-function tick(){fetch("/api/now",{cache:"no-store"}).then(function(r){return r.ok?r.json():null}).then(function(j){if(j){el.textContent=j.song||"Manele non-stop · LIVE"}}).catch(function(){})}
+(function(){
+function get(u,f){fetch(u,{cache:"no-store"}).then(function(r){return r.ok?r.json():null}).then(function(j){if(j)f(j)}).catch(function(){})}
+function el(t,c,x){var e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e}
+/* Same rule as ro_count in src/i18n.rs: 1 server, 2 servere, 20 de servere. */
+function nr(n,one,many){var r=n%100;return n===1?"1 "+one:(n===0||(r>=1&&r<20))?n+" "+many:n+" de "+many}
+function ago(at){var s=Math.max(0,Math.floor(Date.now()/1000)-at),m=Math.floor(s/60),h=Math.floor(m/60),d=Math.floor(h/24);
+if(m<1)return "chiar acum";if(m<60)return m===1?"acum un minut":"acum "+nr(m,"min","min");
+if(h<24)return h===1?"acum o oră":"acum "+nr(h,"oră","ore");return d===1?"acum o zi":"acum "+nr(d,"zi","zile")}
+var song=document.getElementById("song"),crowd=document.getElementById("crowd"),mic=document.getElementById("mic"),caiet=document.getElementById("caiet"),last=null;
+function mese(list){
+if(!Array.isArray(list)||!list.length)return;
+var d=list[0],key=d.at+"|"+d.table+"|"+d.from+"|"+d.to;
+if(key!==last){
+var box=el("div","mic-on"+(last===null?"":" mic-new"));
+var bar=el("div","mic-bar");var tag=el("span","mic-tag");tag.appendChild(el("i"));tag.appendChild(document.createTextNode("La microfon"));
+bar.appendChild(tag);bar.appendChild(el("span","mic-masa","Masa "+d.table));box.appendChild(bar);
+var p=el("p","mic-text");p.appendChild(el("span","mic-who","De la Masa "+d.table+", de la "+d.from+" pentru "+d.to+": "));p.appendChild(document.createTextNode(d.line));
+box.appendChild(p);mic.replaceChildren(box);last=key}
+caiet.replaceChildren();
+list.slice(1,10).forEach(function(e){var li=el("li");li.appendChild(el("span","masa","Masa "+e.table));
+var t=el("span","rand");t.appendChild(el("b",null,e.from+" pentru "+e.to));t.appendChild(document.createTextNode(": "+e.line));li.appendChild(t);
+li.appendChild(el("span","cand",ago(e.at)));caiet.appendChild(li)});
+caiet.hidden=list.length<2}
+function tick(){
+get("/api/now",function(j){song.textContent=j.song||"Manele non-stop · LIVE"});
+get("/api/stats",function(j){if(typeof j.playing!=="number"||typeof j.listeners!=="number"){crowd.hidden=true;return}
+crowd.textContent=j.playing>0?"Acum în local: "+nr(j.playing,"server","servere")+", "+nr(j.listeners,"ascultător","ascultători")+".":"Acum în local: liber la mese. Primul venit alege masa.";crowd.hidden=false});
+if(mic)get("/api/dedications",mese)}
 tick();setInterval(tick,20000)})();
 </script>

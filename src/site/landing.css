@@ -75,3 +75,42 @@ h2{margin:0;font:400 clamp(1.5rem,5vw,2.2rem)/1.15 "Bungee",Impact,sans-serif}
   *,*::before,*::after{animation:none!important;transition:none!important}
   .ticker-view{overflow-x:auto}
 }
+
+/* Who is in the club right now */
+.crowd{margin:0;padding:.5rem 1.25rem;background:rgba(8,6,4,.92);border-left:4px solid #b17b17;
+  color:var(--muted);font-weight:700;font-size:.98rem}
+
+/* Dedications from the tables: the one at the mic, then the lautar's notebook */
+.mese{max-width:720px;margin-left:auto;margin-right:auto}
+.mese h2{text-align:center;margin-bottom:1.4rem}
+.mic-empty{margin:0;padding:1.6rem 1.25rem;text-align:center;font-style:italic;color:var(--muted);
+  border-top:1px solid rgba(233,194,90,.3);border-bottom:1px solid rgba(233,194,90,.3)}
+.mic-on{filter:drop-shadow(0 12px 24px rgba(0,0,0,.6))}
+.mic-bar{display:flex;align-items:stretch;width:fit-content;max-width:100%}
+.mic-tag{display:flex;align-items:center;gap:.45rem;padding:.35rem .75rem;background:var(--red);color:#fff;
+  font:400 .8rem/1 "Bungee",Impact,sans-serif;letter-spacing:.03em;white-space:nowrap}
+.mic-tag i{width:.55rem;height:.55rem;border-radius:50%;background:#fff;animation:blink 1.2s ease-in-out infinite}
+.mic-masa{padding:.4rem 1.6rem .35rem 1rem;background:var(--metal-x);color:#241602;white-space:nowrap;
+  font:400 .95rem/1.2 "Bungee",Impact,sans-serif;clip-path:polygon(0 0,100% 0,calc(100% - .8rem) 100%,0 100%)}
+.mic-text{margin:0;padding:1.2rem 1.25rem 1.3rem;background:linear-gradient(90deg,rgba(8,6,4,.96),rgba(20,15,8,.92));
+  border-left:4px solid var(--red);border-bottom:2px solid #b17b17;
+  font-size:clamp(1.2rem,4vw,1.75rem);line-height:1.3;font-weight:800;color:#fff;overflow-wrap:anywhere;text-wrap:balance}
+.mic-who{display:block;margin-bottom:.35rem;font-size:.62em;font-weight:700;color:var(--gold);letter-spacing:.01em}
+.mic-new{animation:la-microfon .6s cubic-bezier(.2,.7,.2,1) both}
+@keyframes la-microfon{from{opacity:0;transform:translateY(.6rem)}to{opacity:1;transform:none}}
+/* The notebook: one ruled line per order, table number in the margin */
+.caiet{margin:1.4rem 0 0;padding:.3rem 0;list-style:none;
+  background:#0b0906;border:1px solid rgba(177,123,23,.7);border-left:3px double var(--red);border-radius:2px}
+.caiet li{display:grid;grid-template-columns:5.2rem 1fr auto;column-gap:.9rem;align-items:baseline;
+  padding:.6rem .9rem;border-bottom:1px dashed rgba(233,194,90,.28)}
+.caiet li:last-child{border-bottom:0}
+.caiet .masa{font:400 .8rem/1 "Bungee",Impact,sans-serif;color:var(--gold);white-space:nowrap}
+.caiet .rand{min-width:0;overflow-wrap:anywhere;font-style:italic}
+.caiet .rand b{font-style:normal;font-weight:800;color:#fff}
+.caiet .cand{color:var(--muted);font-size:.85rem;white-space:nowrap}
+.mese-hint{margin:1.1rem 0 0;text-align:center;color:var(--muted);font-size:.95rem}
+.mese-hint code{color:var(--gold);font-weight:700}
+@media (max-width:520px){
+  .caiet li{grid-template-columns:1fr auto;row-gap:.2rem}
+  .caiet .rand{grid-column:1 / -1;grid-row:2}
+}

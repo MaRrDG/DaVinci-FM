@@ -91,6 +91,8 @@ pub struct Mixer {
 fn new_encoder(bitrate: Bitrate, mix_mode: MixMode) -> Result<OpusEncoder> {
     let mut encoder = OpusEncoder::new(SAMPLE_RATE, mix_mode.to_opus(), CodingMode::Audio)?;
     encoder.set_bitrate(bitrate)?;
+    // DaVinci FM patch (vendor/SONGBIRD_PATCH.md).
+    encoder.set_complexity(crate::driver::opus_complexity())?;
 
     Ok(encoder)
 }

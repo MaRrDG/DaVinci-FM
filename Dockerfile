@@ -27,13 +27,19 @@ FROM debian:bookworm-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --no-create-home --uid 10001 --shell /usr/sbin/nologin davinci
+    && useradd --system --no-create-home --uid 10001 --shell /usr/sbin/nologin davinci \
+    && mkdir -p /data \
+    && chown 10001:10001 /data
 COPY --from=builder /usr/local/bin/davinci-fm /usr/local/bin/davinci-fm
 # Fewer glibc malloc arenas keeps RSS low with many threads.
+# STATE_FILE: sessions to resume after a restart and per-server settings, on the /data
+# volume (created above, owned by the bot's user so a fresh named volume is writable).
 ENV MALLOC_ARENA_MAX=2 \
     HTTP_BIND=0.0.0.0:8080 \
+    STATE_FILE=/data/state.json \
     RUST_LOG=info
 USER davinci
+VOLUME /data
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
     CMD ["/usr/local/bin/davinci-fm", "--healthcheck"]

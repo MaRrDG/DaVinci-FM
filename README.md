@@ -2,8 +2,9 @@
 
 Discord bot that streams live manele, non-stop (audio only), into a voice channel.
 
-- Rust: serenity 0.12 + songbird 0.6 (Discord DAVE end-to-end encrypted voice). Plays a SHOUTcast MP3 stream (128 kbps) through songbird's HTTP input and symphonia's MP3 decoder. No ffmpeg, no yt-dlp.
-- Leaves on its own when the voice channel is empty. It keeps a single "now playing" message, updates it as songs change and deletes it when leaving.
+- Rust: serenity 0.12 + songbird 0.6 (Discord DAVE end-to-end encrypted voice). One shared connection to a SHOUTcast MP3 stream (128 kbps), decoded with symphonia and encoded to Opus once for all servers (see [Scaling notes](#scaling-notes)). No ffmpeg, no yt-dlp.
+- Leaves on its own when the voice channel is empty. It keeps a single "Live" message per server, updates it and deletes it when leaving.
+- English by default, Romanian for users and servers set to Romanian. Remembers playing servers and their volume across restarts.
 - Runs in Docker on contabo-vps (`/opt/davinci-fm`). The token lives only in `/opt/davinci-fm/.env` on the VPS.
 
 Application ID: `1581330677645705361`
@@ -20,6 +21,8 @@ Invite: <https://discord.com/oauth2/authorize?client_id=1581330677645705361&scop
 | <https://davinci-fm.mario-theodor.ro/privacy> | Privacy Policy (`docs/privacy.md`) |
 | <https://davinci-fm.mario-theodor.ro/health> | `{"status":"ok","guilds":N,"playing":M,"version":"x.y.z"}`, 200 when the gateway is ready, 503 before |
 | <https://davinci-fm.mario-theodor.ro/api/now> | `{"song":"..."}` (or `null`), current song, cached 15 s server-side for all visitors; the landing page polls it every 20 s |
+| <https://davinci-fm.mario-theodor.ro/api/stats> | `{"servers":N,"playing":M,"listeners":L}`: servers the bot is in, servers playing, non-bot members in the bot's voice channels (from the gateway cache). Cached 5 s. All `null` in `WEB_ONLY` mode, and the page hides the line |
+| <https://davinci-fm.mario-theodor.ro/api/dedications> | `[{"table":7,"from":"Mario","to":"Sorinel","line":"...","at":1765570000}]`, the last 10 user dedications, newest first (see [Dedications](#dedications)). Cached 5 s. `[]` when switched off or in `WEB_ONLY` mode |
 | <https://davinci-fm.mario-theodor.ro/logo.jpg> | Logo (`assets/logo.jpg`, also favicon and og:image), cached for a year |
 
 The bot serves these itself on `HTTP_BIND` (container port 8080, published on the host as `127.0.0.1:3015`), behind nginx/Cloudflare. `CONTACT_PLACEHOLDER` in the docs is replaced with the `CONTACT` env var. Page templates and CSS live in `src/site/` and are compiled into the binary; preview them locally with `PREVIEW_SECS=120 cargo test preview_site -- --ignored` and open <http://127.0.0.1:18080/>.
@@ -29,9 +32,14 @@ The bot serves these itself on `HTTP_BIND` (container port 8080, published on th
 | Command | What it does |
 |---|---|
 | `/radio` | Joins your voice channel and plays the manele stream. If already playing in the server, moves to your channel. |
-| `/stop` | Stops, leaves the voice channel and deletes the now-playing message. |
-| `/now` | Shows the current song (only to you). |
-| `/help` | Commands and links to the site, terms and privacy (only to you). |
+| `/stop` | Stops, leaves the voice channel and deletes the Live message. |
+| `/now` | Shows the current song and the volume (only to you). |
+| `/volume level:<1-150>` (ro: `/volum nivel:`) | Sets the volume for the server, at once, and remembers it. You must be in the bot's voice channel; with nothing playing it is stored for next time. |
+| `/dedication for:<member> message:<preset> [text:<up to 60 chars>]` (ro: `/dedicatie pentru: mesaj: text:`) | Puts a dedication in the server's Live message for about 3 minutes. See [Dedications](#dedications). |
+| `/dedications state:<on\|off>` (ro: `/dedicatii stare:`) | Admins only (Manage Server): turns dedications on or off for the server. Default on. |
+| `/help` | The commands as a "VIP menu" and links to the site, terms and privacy (only to you). |
+
+Language: command names and descriptions are English with Romanian localizations (Discord shows them by the user's client language). Replies and `/help` follow the invoking user's Discord language (`ro` gives Romanian, anything else English). The shared Live message and the lines the bot posts when it leaves follow the server's preferred locale, which is `en-US` unless the server is a Community server with its language set to Romanian. All texts live in `src/i18n.rs`.
 
 Commands are registered globally on startup (can take up to an hour to show up the first time). Set `DEV_GUILD_ID` to also register them instantly on one test server.
 
@@ -39,9 +47,28 @@ Behavior:
 - Checks Connect + Speak permissions and the channel user limit before joining; stage channels are not supported yet.
 - Without Send Messages / Embed Links in the command channel it still plays, just without the now-playing message.
 - 3 s per-server cooldown on `/radio` and `/stop`. Optional global cap with `MAX_ACTIVE_GUILDS`.
-- Stream drops reconnect with backoff (2 s, 5 s, 10 s), rotating through the three Manele mirrors (each server starts on mirror `guild_id % 3`). After 5 consecutive failures it posts "Stream indisponibil" and leaves. The counter resets after 60 s of good playback.
-- Leaves after `AUTO_LEAVE_SECS` (default 90) with no listeners; cleans up when kicked/disconnected or removed from the server.
-- Presence: "Listening to /radio · DaVinci FM".
+- Stream drops reconnect with backoff (2 s, 5 s, 10 s), rotating through the three Manele mirrors. This happens once, in the shared hub, for all servers. After 5 consecutive failures every playing server gets a "stream unavailable" Live message and the bot leaves. The counter resets after 60 s of good playback.
+- Leaves after `AUTO_LEAVE_SECS` (default 90) with no listeners, and after `MUTED_LEAVE_SECS` (default 120) of being server-muted by a moderator (unmuting in time cancels it). In both cases, and when a moderator disconnects it, it posts one line in the channel where `/radio` was used, if it may post there. Cleans up when removed from the server.
+- The Live message shows a rotating house "dedication" joke (a new one every 5 minutes), the song when the station publishes one, and users' dedications. Replies come from small pools of variants and do not repeat back to back in a server.
+- Presence: a rotating set of Romanian status lines, changed every 5 minutes (one gateway update per shard), never the same twice in a row.
+
+### State and restarts
+
+The bot keeps a small JSON file (`STATE_FILE`, default `/data/state.json`, written atomically: temp file, fsync, rename) with, per server: the voice and text channel of the running session, the volume and whether dedications are off. In Docker it lives on the named volume `davinci-data` mounted at `/data`, which the image creates writable for the bot's user (uid 10001).
+
+- On a graceful shutdown (SIGTERM, `docker compose up -d --build`) the bot leaves voice and deletes its Live messages but keeps the sessions in the file. On the next start, as each server's data arrives from the gateway, it rejoins the saved voice channel if at least one non-bot member is still there, and posts a fresh Live message. Otherwise (channel empty or deleted, no permission to join, server not back within 2 minutes) the saved session is dropped.
+- `/stop`, auto-leave, being kicked or a stream failure end the session and remove it from the file; the volume stays. Removing the bot from a server deletes its whole entry.
+- If the file is missing it is created. If it is corrupt it is moved aside to `state.corrupt` and the bot starts empty. If it cannot be read or written (for example no `/data` volume), the bot logs a warning and keeps running without persistence. It never fails to start because of it.
+
+### Dedications
+
+`/dedication` shows "Dedication from A for B: <preset line>" in the server's Live message for about 3 minutes; more wait in a queue of at most 5. The sender must be in the bot's voice channel while it plays, the target must be a non-bot member. Limits: one per user every 2 minutes, 5 per server every 10 minutes.
+
+- The optional free text is shown only in that server's Live message, and only if it passes a strict filter (`src/dedication.rs`, word list in `src/blocklist.txt`): no links or domains, no `@`/`#`, no invite or handle patterns, no runs of 5+ digits, no invisible or control characters, no shouting, no repeated-character spam, no blocked words (look-alike letters and digit substitutions are normalized first). Markdown is escaped. A refused text gets a reply saying why.
+- Outside the server only a reduced form exists, by construction (`PublicDedication` has no field for free text): the two display names reduced to letters, spaces and hyphens, at most 20 characters, or "un fan" when nothing usable is left, plus the preset line. It can take one slot of the bot's status (at most every other 5-minute slot, servers taking turns) and appears on the website under "Dedicații de la mese", where each server is "Masa N" (a salted hash of the server id, modulo 40, plus 1; never the name or id). The website list is the last 10, in memory only.
+- Admins switch dedications per server with `/dedications`. A server whose dedications were removed by its admins twice within an hour (turned off while some were showing, or the Live message deleted while it showed one) is left out of the status and the website for 24 hours.
+- Accepted dedications are logged at info level with the server id and the user id, never the text.
+- Global switches: `DEDICATIONS=0` (feature off), `DEDICATIONS_IN_PRESENCE=0`, `DEDICATIONS_ON_SITE=0`.
 
 ## Configuration
 
@@ -51,11 +78,19 @@ See [`.env.example`](.env.example).
 |---|---|---|
 | `DISCORD_TOKEN` | (required) | Bot token. Never logged. |
 | `AUTO_LEAVE_SECS` | `90` | Seconds alone before leaving. |
+| `MUTED_LEAVE_SECS` | `120` | Seconds server-muted before leaving. |
+| `STATE_FILE` | `/data/state.json` | Sessions to resume and per-server settings (see [State and restarts](#state-and-restarts)). |
+| `DEDICATIONS` | `1` | `0` turns user dedications off everywhere. |
+| `DEDICATIONS_IN_PRESENCE` | `1` | `0` keeps dedications out of the bot's status. |
+| `DEDICATIONS_ON_SITE` | `1` | `0` removes the dedications section from the website. |
+| `WEB_ONLY` | unset | `1` serves only the website (no token, no Discord connection). |
 | `DEV_GUILD_ID` | unset | Extra instant command registration on this guild. |
 | `HTTP_BIND` | `0.0.0.0:8080` | Web server bind address. |
 | `SITE_URL` | `https://davinci-fm.mario-theodor.ro` | Used in `/help` links. |
 | `CONTACT` | unset | Contact line on `/terms` and `/privacy`. |
 | `MAX_ACTIVE_GUILDS` | `0` | Max servers playing at once (0 = unlimited). |
+| `DFM_OPUS_BITRATE` | `96000` | Opus bitrate of the shared stream, bits per second (16000 to 256000). |
+| `DFM_OPUS_COMPLEXITY` | `10` | Opus encoder complexity, 0 to 10 (see [Scaling notes](#scaling-notes)). |
 | `DFM_PACER` | `1` | `0` turns the UDP pacer off (see [Jitter workaround](#jitter-workaround)). |
 | `DFM_PACER_DELAY_MS` | `300` | Pacer playout delay in ms (20 to 5000). |
 | `DFM_PACER_THREADS` | `min(4, cores)` | Pacer sender threads (1 to 16). |
@@ -96,7 +131,7 @@ nginx proxies `davinci-fm.mario-theodor.ro` to `http://127.0.0.1:3015`. The cont
 
 ```sh
 cargo test                              # unit tests
-cargo test -- --ignored --nocapture     # live check: stream mirrors decode as MP3, /currentsong parses
+cargo test -- --ignored --nocapture     # live check: every mirror decodes to 48 kHz stereo at real-time rate, /currentsong parses
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
@@ -107,9 +142,15 @@ libopus is built from source by `libopus_sys` and needs **cmake**. On Windows wi
 ## Scaling notes
 
 - Source (internal, not shown to users): Radio Tequila Manele, SHOUTcast mirrors `asculta`/`live`/`live2.radiotequila.ro:7000`. The station is named publicly only in the Terms of Service; branding in song metadata is stripped before display.
-- Target: about 40 concurrent voice streams. Each playing server opens its **own** HTTP connection to a stream mirror (128 kbps each, about 5 Mbit/s for 40) and decodes MP3 separately; songbird then re-encodes Opus per call. Starting mirrors are spread by `guild_id % 3`.
+- Target: about 40 concurrent voice streams.
+- **One upstream for everybody** (`src/hub.rs`, `src/upstream.rs`). The hub holds a single HTTP connection to a mirror, decodes the MP3 once, resamples 44.1 to 48 kHz once (rubato `FftFixedInOut`, 882 frames in, 960 out: the exact 147:160 ratio, so pitch and speed are untouched) and encodes Opus once (20 ms frames, 96 kbps by default). Every playing server subscribes and gets the same encoded frames (`Arc<[u8]>`, no copies).
+- **Fan-out**: each subscriber has its own bounded queue (150 frames, 3 s). The hub never waits for a subscriber: a full queue marks that subscriber as overflowed and it jumps to the live position; the others are not affected. A new subscriber starts from live audio with about 1 s of cushion (50 frames), not from the start of the station's connect burst. The audio queued for a server is at most 150 shared frames of about 240 bytes (roughly 40 kB of references into buffers all servers share).
+- **Lifetime**: the hub connects when the first server subscribes and disconnects about 10 s after the last one leaves. Mirror failover, backoff and giving up live in the hub.
+- **No per-server encode**: songbird forwards the hub's Opus frames untouched (its passthrough path) while a server's volume is 100%. At any other volume songbird decodes, scales and re-encodes that server's audio itself, which costs about one Opus decode and one encode per such server.
+- **Measured cost** (`davinci-fm --bench-audio [seconds]`, no token needed; figures are ms of CPU per second of audio on the development PC, release build): MP3 decode + resample about 2 ms/s; one Opus encode at 96 kbps about 15 ms/s at complexity 10, about 12 at 7, about 9 to 10 at 5 or 6; at songbird's former 128 kbps default about 16. Before the hub, 40 servers paid decode + encode 40 times (about 740 ms/s, three quarters of a core); now it is paid once (about 17 ms/s).
+- **Opus settings**: `DFM_OPUS_BITRATE` (default 96000; the source is 128 kbps MP3, and 96 kbps Opus stereo is above the point where music is generally considered transparent) and `DFM_OPUS_COMPLEXITY` (default 10, the libopus default and best quality). The encoder runs once for the whole bot, so lowering the complexity saves at most a few ms/s there; it only pays off when many servers use a volume other than 100%, because the same value is given to songbird's own encoder. 6 or 7 is then a reasonable choice: lower values make the encoder skip part of its analysis, which costs some quality on dense music.
+- The tokio runtime has 2 worker threads; nothing polls in a busy loop (per-server housekeeping ticks every 15 s, the song lookup is shared and cached 15 s, website numbers are cached 5 s).
 - The active voice connection count is logged at info level whenever it changes and is exposed as `playing` in `/health`.
-- Planned optimization (not implemented): one shared upstream connection + MP3 decode for Manele, fanned out to all playing servers.
 
 ## Verification checklist (Discord app verification)
 
@@ -120,5 +161,4 @@ libopus is built from source by `libopus_sys` and needs **cmake**. On Windows wi
 
 ## Roadmap
 - v1: live manele stream (this).
-- Shared upstream connection (see Scaling notes).
 - v2 (idea): its own radio built from the Tequila Music TV library (`https://tequilamusic.net/rsslib.xml`, 1087 titles). Audio sourced and compressed ahead of time, then played on shuffle.

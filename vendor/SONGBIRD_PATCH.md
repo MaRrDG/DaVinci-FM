@@ -53,6 +53,17 @@ diff -ru ~/.cargo/registry/src/index.crates.io-*/songbird-0.6.1 vendor/songbird
 
 Known limits: the mixer thread itself can still be frozen; that is only hidden while the freeze is shorter than the delay (otherwise the queue runs dry: a gap, then a clean restart instead of a burst). A sender thread frozen in the instant between claiming a packet and sending it delays that one packet, and the next packet of that stream may overtake it; Discord's receivers reorder by RTP sequence number. If every sender thread is held up for more than about a second, a stream's ring fills and its oldest unsent packets are discarded (counted as `dropped`). Timing is only as fine as the OS sleep: about 0.1 ms late on Linux, up to 1 ms on Windows.
 
+## Opus encoder complexity
+
+A second, unrelated patch. Upstream creates the mixer's Opus encoder with libopus's default complexity (10) and offers no way to change it. The bot normally bypasses that encoder (the hub's Opus frames pass through untouched, see the README's "Scaling notes"), but a guild whose volume is not 100% is decoded, scaled and re-encoded by songbird, and should then cost the same as the hub's own encoder.
+
+| File | Change |
+|---|---|
+| `src/driver/mod.rs` | New `pub fn set_opus_complexity(u8)` and `pub(crate) fn opus_complexity()`, backed by a static (default 10, as upstream). |
+| `src/driver/tasks/mixer/mod.rs` | `new_encoder` calls `encoder.set_complexity(crate::driver::opus_complexity())?` after setting the bitrate. |
+
+The bot calls `songbird::driver::set_opus_complexity` once at startup with `DFM_OPUS_COMPLEXITY` (`src/main.rs`). Without that call behaviour is exactly upstream. When upgrading songbird, re-apply these two edits; search for `fn new_encoder`.
+
 ## Tests
 
 The pacer's tests live in the bot crate (`src/jitter.rs`), because `cargo test` at the repository root does not run a path dependency's own tests. `davinci-fm --jitter-test [seconds]` measures how punctual it is on a host, `davinci-fm --bench-pacer [seconds]` what it costs (CPU time, wake-ups) with 1, 10 and 40 streams.
