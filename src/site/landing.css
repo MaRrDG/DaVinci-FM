@@ -117,12 +117,13 @@ h2{margin:0;font:400 clamp(1.5rem,5vw,2.2rem)/1.15 "Bungee",Impact,sans-serif}
 
 /* E60 drive-by: a background layer under everything, a pass now and then (script at the end of
    landing.html). The photo faces left, so a left-to-right pass mirrors it. */
-.car-road{position:fixed;inset:0;overflow:hidden;z-index:-1;pointer-events:none}
+/* Above the content: under it the page sections hid the wheels and caught the clicks. */
+.car-road{position:fixed;inset:0;overflow:hidden;z-index:40;pointer-events:none}
 .car{position:absolute;left:0;bottom:2vh;width:calc(clamp(240px,32vw,500px) * var(--size,1));visibility:hidden;will-change:transform;pointer-events:auto;cursor:pointer}
 .car-body{position:relative}
 .car.ltr .car-body{transform:scaleX(-1)}
-.car-body img{display:block;width:100%;height:auto;opacity:.55;filter:brightness(1.05) saturate(.95);animation:car-bump .42s ease-in-out infinite alternate}
-.car:hover .car-body img{opacity:.8}
+.car-body img{display:block;width:100%;height:auto;opacity:.92;filter:drop-shadow(0 6px 10px rgba(0,0,0,.6));animation:car-bump .42s ease-in-out infinite alternate}
+.car:hover .car-body img{opacity:1}
 .car-eye{position:absolute;left:11.6%;top:42.5%;width:4.5%;aspect-ratio:1;border-radius:50%;
   background:radial-gradient(circle,#fffbe8 0 30%,rgba(255,236,170,.55) 45%,transparent 70%);
   box-shadow:0 0 18px 6px rgba(255,230,160,.35);animation:car-eyes 1.6s ease-in-out infinite alternate}
