@@ -1081,11 +1081,21 @@ async fn delete_message(http: &Http, guild_id: GuildId, channel: ChannelId, id: 
     }
 }
 
-/// The guild's language for shared messages (its preferred locale).
+/// The guild's language for shared messages. Almost every server keeps Discord's default
+/// locale (`en-US`) whatever its members speak, and this bot's audience is Romanian, so the
+/// default counts as Romanian; only a server that picked another locale gets English.
 fn guild_lang(cache: &Cache, guild_id: GuildId) -> Lang {
     cache
         .guild(guild_id)
-        .map_or(Lang::En, |g| Lang::from_locale(&g.preferred_locale))
+        .map_or(Lang::Ro, |g| guild_lang_for(&g.preferred_locale))
+}
+
+fn guild_lang_for(preferred_locale: &str) -> Lang {
+    if preferred_locale == "en-US" {
+        Lang::Ro
+    } else {
+        Lang::from_locale(preferred_locale)
+    }
 }
 
 /// Whether the bot is muted by a moderator in this guild (not self-mute).
