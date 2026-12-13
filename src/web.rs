@@ -1,5 +1,5 @@
 //! Tiny HTTP server: landing page, terms, privacy, logo, the site's stylesheet and scripts,
-//! health and the web player's stream (`/live`).
+//! health and the web player's streams (`/live`, `/live/<station>`).
 
 use std::convert::Infallible;
 use std::io::{Read, Write};
@@ -11,7 +11,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{header, HeaderName, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -20,15 +20,18 @@ use bytes::Bytes;
 
 use crate::config::{Config, INVITE_URL};
 use crate::dedication::SiteEntry;
-use crate::hub::Hub;
-use crate::nowplaying::{api_now_body, NowCache};
+use crate::hub::WebListener;
+use crate::radios::Radios;
+use crate::station;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const TERMS_MD: &str = include_str!("../docs/terms.md");
 const PRIVACY_MD: &str = include_str!("../docs/privacy.md");
 const CONTACT_PLACEHOLDER: &str = "CONTACT_PLACEHOLDER";
+/// In the terms: replaced by the list of stations (names from stations.txt).
+const STATIONS_PLACEHOLDER: &str = "STATIONS_PLACEHOLDER";
 const DEFAULT_CONTACT: &str = "Contact: see the bot's Discord profile";
-/// How long `/api/stats` and `/api/dedications` answers are reused.
+/// How long `/api/now`, `/api/stats` and `/api/dedications` answers are reused.
 const LIVE_TTL: Duration = Duration::from_secs(5);
 
 /// What the website shows about the running bot. Absent in `WEB_ONLY` mode.
@@ -73,20 +76,66 @@ struct Pages {
     not_found: String,
 }
 
-/// The web player: `/live` streams the hub's MP3 to browsers. Absent with `WEB_PLAYER=0`.
-pub struct Radio {
-    pub hub: Arc<Hub>,
+/// The web player: `/live` (the default station) and `/live/<id>` stream a station's MP3
+/// to browsers, at most `WEB_LISTENERS_MAX` over all stations together. Absent with
+/// `WEB_PLAYER=0`.
+struct WebPlayer {
     /// `WEB_LISTENERS_MAX`.
-    pub max: usize,
+    max: usize,
+    /// Browsers on any `/live` now (a seat is taken before the hub is asked).
+    seats: AtomicUsize,
+}
+
+impl WebPlayer {
+    /// Takes a seat unless the house is full.
+    fn sit(&self) -> bool {
+        let mut n = self.seats.load(Ordering::Acquire);
+        while n < self.max {
+            match self
+                .seats
+                .compare_exchange_weak(n, n + 1, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return true,
+                Err(now) => n = now,
+            }
+        }
+        false
+    }
+
+    fn leave(&self) {
+        self.seats.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// A browser's stream; gives its seat back when the browser goes.
+struct Seated {
+    listener: WebListener,
+    player: Arc<WebPlayer>,
+}
+
+impl futures_core::Stream for Seated {
+    type Item = Result<Bytes, Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.listener).poll_next(cx)
+    }
+}
+
+impl Drop for Seated {
+    fn drop(&mut self) {
+        self.player.leave();
+    }
 }
 
 #[derive(Clone)]
 struct AppState {
     stats: Arc<Stats>,
-    now: Arc<NowCache>,
+    /// Every station's hub: read from memory only (titles, counts), except `/live`.
+    radios: Arc<Radios>,
     pages: Arc<Pages>,
     live: Option<Arc<dyn Live>>,
-    radio: Option<Arc<Radio>>,
+    player: Option<Arc<WebPlayer>>,
+    now_json: Arc<Cached>,
     stats_json: Arc<Cached>,
     dedications_json: Arc<Cached>,
 }
@@ -106,10 +155,36 @@ fn escape_html(s: &str) -> String {
     out
 }
 
-/// Replace the contact placeholder and render markdown to an HTML fragment.
+/// The stations as a markdown list, names from stations.txt (for the terms).
+fn stations_markdown() -> String {
+    station::all()
+        .iter()
+        .map(|s| format!("- {}\n", escape_html(&s.name)))
+        .collect()
+}
+
+/// The landing page's station picker: a button per station, `default` pressed.
+fn station_buttons(default: usize) -> String {
+    station::all()
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            format!(
+                "<li><button type=\"button\" class=\"cum-b js-cum\" data-id=\"{}\" aria-pressed=\"{}\">{}</button></li>\n",
+                escape_html(&s.id),
+                i == default,
+                escape_html(&s.name)
+            )
+        })
+        .collect()
+}
+
+/// Replace the contact and stations placeholders and render markdown to an HTML fragment.
 pub fn render_markdown(md: &str, contact: Option<&str>) -> String {
     let contact = escape_html(contact.unwrap_or(DEFAULT_CONTACT));
-    let md = md.replace(CONTACT_PLACEHOLDER, &contact);
+    let md = md
+        .replace(CONTACT_PLACEHOLDER, &contact)
+        .replace(STATIONS_PLACEHOLDER, &stations_markdown());
     let mut opts = pulldown_cmark::Options::empty();
     opts.insert(pulldown_cmark::Options::ENABLE_TABLES);
     opts.insert(pulldown_cmark::Options::ENABLE_STRIKETHROUGH);
@@ -240,6 +315,10 @@ fn page(site: &Site, spec: &PageSpec<'_>) -> String {
         ("", "Apare în statusul botului.", "")
     };
     let audio_src = if site.player { " src=\"/live\"" } else { "" };
+    let default = site.default_station.min(station::all().len() - 1);
+    let stations = station_buttons(default);
+    let default_id = escape_html(&station::all()[default].id);
+    let default_name = escape_html(&station::all()[default].name);
     let (eggs, js) = (eggs_src(), js_src());
     let body = fill(
         spec.body,
@@ -249,6 +328,9 @@ fn page(site: &Site, spec: &PageSpec<'_>) -> String {
             ("WHERE_SHOWN", where_shown),
             ("NAV_MESE", nav_mese),
             ("AUDIO_SRC", audio_src),
+            ("STATIONS", &stations),
+            ("DEFAULT_STATION", &default_id),
+            ("DEFAULT_STATION_NAME", &default_name),
             ("EGGS_SRC", &eggs),
             ("JS_SRC", &js),
         ],
@@ -269,6 +351,8 @@ pub struct Site {
     pub dedications: bool,
     /// The web player is on (`/live` exists): the landing page's play button uses it.
     pub player: bool,
+    /// The station shown first (index into stations.txt), `DEFAULT_STATION`.
+    pub default_station: usize,
 }
 
 impl Site {
@@ -278,6 +362,7 @@ impl Site {
             contact: contact.unwrap_or(DEFAULT_CONTACT).to_owned(),
             dedications: true,
             player: true,
+            default_station: 0,
         }
     }
 
@@ -288,6 +373,11 @@ impl Site {
 
     pub fn player(mut self, on: bool) -> Self {
         self.player = on;
+        self
+    }
+
+    pub fn default_station(mut self, i: usize) -> Self {
+        self.default_station = i;
         self
     }
 }
@@ -400,16 +490,9 @@ async fn not_found(State(state): State<AppState>) -> Response {
     html(StatusCode::NOT_FOUND, &state.pages.not_found)
 }
 
+/// `/api/now`: every station's song, from memory (`Radios::now_body`). Never connects.
 async fn api_now(State(state): State<AppState>) -> Response {
-    let song = state.now.get().await;
-    (
-        [
-            (header::CONTENT_TYPE, "application/json"),
-            (header::CACHE_CONTROL, "public, max-age=15"),
-        ],
-        api_now_body(song.as_deref()),
-    )
-        .into_response()
+    json(state.now_json.get(|| state.radios.now_body()))
 }
 
 /// `/api/stats` body. Without a bot in this process (`WEB_ONLY`) the Discord numbers are
@@ -474,7 +557,7 @@ async fn api_stats(State(state): State<AppState>) -> Response {
                     live.listeners(),
                 )
             }),
-            state.radio.as_ref().map_or(0, |r| r.hub.web_listeners()),
+            state.radios.web_listeners(),
         )
     }))
 }
@@ -508,14 +591,39 @@ fn live_full() -> Response {
         .into_response()
 }
 
-/// `GET /live`: the radio as one endless MP3 response, while there is room.
-async fn live_stream(State(state): State<AppState>) -> Response {
-    let Some(radio) = state.radio.as_ref() else {
+/// A station as one endless MP3 response, while there is a seat (`WEB_LISTENERS_MAX`
+/// over all stations).
+async fn listen(state: AppState, station: usize) -> Response {
+    let Some(player) = state.player.clone() else {
         return not_found(State(state)).await;
     };
-    match radio.hub.listen(radio.max) {
-        Some(listener) => (live_headers(), Body::from_stream(listener)).into_response(),
-        None => live_full(),
+    if !player.sit() {
+        return live_full();
+    }
+    // The global seat is the limit; the hub only counts.
+    match state.radios.get(station).hub.listen(usize::MAX) {
+        Some(listener) => {
+            let body = Body::from_stream(Seated { listener, player });
+            (live_headers(), body).into_response()
+        }
+        None => {
+            player.leave();
+            live_full()
+        }
+    }
+}
+
+/// `GET /live`: the default station (the address older pages and players know).
+async fn live_stream(State(state): State<AppState>) -> Response {
+    let station = state.radios.default_index();
+    listen(state, station).await
+}
+
+/// `GET /live/<id>`: that station; an unknown id is the 404 page.
+async fn live_station(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.radios.find(&id) {
+        Some(station) => listen(state, station).await,
+        None => not_found(State(state)).await,
     }
 }
 
@@ -534,13 +642,21 @@ impl futures_core::Stream for NoBody {
 /// `HEAD /live`: what a GET would answer, without becoming a listener (it neither
 /// counts nor opens the upstream).
 async fn live_head(State(state): State<AppState>) -> Response {
-    let Some(radio) = state.radio.as_ref() else {
+    let Some(player) = state.player.as_ref() else {
         return not_found(State(state)).await;
     };
-    if radio.hub.web_listeners() >= radio.max {
+    if player.seats.load(Ordering::Acquire) >= player.max {
         return live_full();
     }
     (live_headers(), Body::from_stream(NoBody)).into_response()
+}
+
+/// `HEAD /live/<id>`: as `HEAD /live`, for that station (404 for an unknown id).
+async fn live_station_head(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    if state.radios.find(&id).is_none() {
+        return not_found(State(state)).await;
+    }
+    live_head(State(state)).await
 }
 
 async fn api_dedications(State(state): State<AppState>) -> Response {
@@ -606,26 +722,34 @@ async fn site_js() -> Response {
     picture("text/javascript; charset=utf-8", SITE_JS.as_bytes())
 }
 
+/// `player`: `WEB_LISTENERS_MAX` with the web player on, `None` with `WEB_PLAYER=0`.
 pub fn router(
     stats: Arc<Stats>,
-    now: Arc<NowCache>,
+    radios: Arc<Radios>,
     site: &Site,
     live: Option<Arc<dyn Live>>,
-    radio: Option<Radio>,
+    player: Option<usize>,
 ) -> Router {
-    let player = radio.is_some();
     let state = AppState {
         stats,
-        now,
+        radios,
         pages: Arc::new(Pages::render(site)),
         live,
-        radio: radio.map(Arc::new),
+        player: player.map(|max| {
+            Arc::new(WebPlayer {
+                max,
+                seats: AtomicUsize::new(0),
+            })
+        }),
+        now_json: Arc::default(),
         stats_json: Arc::default(),
         dedications_json: Arc::default(),
     };
     // `WEB_PLAYER=0`: no route, so `/live` is the 404 page like any unknown path.
-    let router = if player {
-        Router::new().route("/live", get(live_stream).head(live_head))
+    let router = if player.is_some() {
+        Router::new()
+            .route("/live", get(live_stream).head(live_head))
+            .route("/live/{id}", get(live_station).head(live_station_head))
     } else {
         Router::new()
     };
@@ -653,16 +777,17 @@ pub fn router(
 pub async fn serve(
     config: &Config,
     stats: Arc<Stats>,
-    now: Arc<NowCache>,
+    radios: Arc<Radios>,
     live: Option<Arc<dyn Live>>,
-    radio: Option<Radio>,
 ) {
     // The dedications section needs a bot in this process and both switches on.
     let show = live.is_some() && config.dedications.enabled && config.dedications.site;
     let site = Site::new(&config.site_url, config.contact.as_deref())
         .dedications(show)
-        .player(radio.is_some());
-    let app = router(stats, now, &site, live, radio);
+        .player(config.web_player)
+        .default_station(radios.default_index());
+    let player = config.web_player.then_some(config.web_listeners_max);
+    let app = router(stats, radios, &site, live, player);
     let listener = match tokio::net::TcpListener::bind(&config.http_bind).await {
         Ok(l) => l,
         Err(e) => {
@@ -726,8 +851,22 @@ mod tests {
     const DOC_CSS: &str = include_str!("site/doc.css");
     const EGGS_CSS: &str = include_str!("site/eggs.css");
 
-    fn test_now() -> Arc<NowCache> {
-        Arc::new(NowCache::new(reqwest::Client::new()))
+    /// Every station of stations.txt on the test source; the counter sums the upstream
+    /// connections opened over all of them.
+    fn test_radios() -> (Arc<Radios>, Arc<AtomicUsize>) {
+        let opened = Arc::new(AtomicUsize::new(0));
+        let o = opened.clone();
+        let (radios, _events) = Radios::new(station::all(), 0, crate::hub::IDLE_GRACE, move |s| {
+            Arc::new(TestStation {
+                opened: o.clone(),
+                title: format!("Artist {} - Song", s.id),
+            }) as Arc<dyn crate::hub::Source>
+        });
+        (Arc::new(radios), opened)
+    }
+
+    fn idle_radios() -> Arc<Radios> {
+        test_radios().0
     }
 
     #[test]
@@ -791,14 +930,17 @@ mod tests {
                 "contact outside legal pages"
             );
         }
-        // The source station is named only in the Terms of Service.
-        for p in [&pages.privacy, &pages.index, &pages.not_found] {
-            assert!(
-                !p.to_lowercase().contains("tequila"),
-                "station named publicly"
-            );
+        // Stations are named, from stations.txt, in the terms (the list of relayed
+        // streams) and the landing page's picker; nowhere else.
+        for s in station::all() {
+            let name = escape_html(&s.name);
+            assert!(pages.terms.contains(&format!("<li>{name}</li>")), "{name}");
+            assert!(pages.index.contains(&format!(">{name}</button>")), "{name}");
         }
-        assert!(pages.terms.to_lowercase().contains("tequila"));
+        for p in [&pages.privacy, &pages.not_found] {
+            assert_eq!(station::named_in(p), None, "station named publicly");
+        }
+        assert!(!pages.terms.contains(STATIONS_PLACEHOLDER));
         // No emoji anywhere on the site (pictographs live above U+2600).
         for p in [&pages.terms, &pages.privacy, &pages.index, &pages.not_found] {
             assert!(
@@ -888,7 +1030,7 @@ mod tests {
         let addr = listener.local_addr().unwrap().to_string();
         let app = router(
             stats.clone(),
-            test_now(),
+            idle_radios(),
             &Site::new("http://localhost", None),
             None,
             None,
@@ -1082,6 +1224,8 @@ mod tests {
         assert_eq!(SITE_JS.matches("setInterval(").count(), 2);
         // The player keeps the cars' hooks the easter eggs use.
         assert!(SITE_JS.contains("window.dfmCar") && SITE_JS.contains("\"dfm:tip\""));
+        // The station picker: chosen station remembered, stream per station, one poll.
+        assert!(SITE_JS.contains("\"dfm-station\"") && SITE_JS.contains("STREAM+\"/\""));
     }
 
     #[test]
@@ -1091,6 +1235,20 @@ mod tests {
         let off = Pages::render(&Site::new("https://x.example", None).player(false)).index;
         assert!(off.contains("<audio id=\"audio\" preload=\"none\"></audio>"));
         assert!(!off.contains("/live") && !off.contains("{{"));
+        // The picker: heading, one button per station, the default pressed; hidden
+        // without a stream.
+        assert!(on.contains("Ce cumetrie vrei?"));
+        assert!(on.contains("<ul class=\"cum\" id=\"cumetrii\" data-default=\"tequila\""));
+        assert_eq!(
+            on.matches("class=\"cum-b js-cum\"").count(),
+            station::all().len()
+        );
+        assert_eq!(on.matches("aria-pressed=\"true\">").count(), 1);
+        assert!(on.contains("data-id=\"tequila\" aria-pressed=\"true\">"));
+        let other = Pages::render(&Site::new("https://x.example", None).default_station(1)).index;
+        assert!(other.contains("data-id=\"nebunya\" aria-pressed=\"true\">"));
+        assert!(other.contains("data-default=\"nebunya\""));
+        assert!(SITE_CSS.contains(".no-radio .cumetrii{display:none}"));
         // Without a stream the page hides the player controls (site.js sets no-radio).
         assert!(SITE_JS.contains("no-radio") && SITE_CSS.contains(".no-radio .play"));
     }
@@ -1102,7 +1260,7 @@ mod tests {
             let addr = listener.local_addr().unwrap().to_string();
             let app = router(
                 stats,
-                test_now(),
+                idle_radios(),
                 &Site::new("http://localhost", None),
                 live,
                 None,
@@ -1173,10 +1331,8 @@ mod tests {
                     || *c == '\u{FE0F}'
             });
             assert_eq!(bad, None, "emoji in {name}");
-            assert!(
-                !text.to_lowercase().contains("tequila"),
-                "station in {name}"
-            );
+            // Names come from stations.txt only, filled in when the page is rendered.
+            assert_eq!(station::named_in(text), None, "station in {name}");
         }
     }
 
@@ -1255,7 +1411,7 @@ mod tests {
         let addr = listener.local_addr().unwrap().to_string();
         let app = router(
             Arc::new(Stats::default()),
-            test_now(),
+            idle_radios(),
             &Site::new("http://localhost", None),
             None,
             None,
@@ -1313,13 +1469,18 @@ mod tests {
     }
 
     /// A station for the web player tests: the test MP3 frame, in real time, through
-    /// the hub's tap (as the real upstream does).
-    struct TestStation;
+    /// the hub's tap (as the real upstream does), and a song title as its metadata.
+    struct TestStation {
+        opened: Arc<AtomicUsize>,
+        title: String,
+    }
 
     #[serenity::async_trait]
     impl crate::hub::Source for TestStation {
         async fn run(&self, _mirror: usize, mut sink: crate::hub::Sink) -> Result<(), String> {
+            self.opened.fetch_add(1, Ordering::SeqCst);
             let mut tap = sink.take_tap();
+            tap.set_title(Some(self.title.clone()));
             for n in 0u32.. {
                 let frame = crate::mp3::test_frame(n % 3 == 0, n as u8);
                 if tap.push(&frame).is_none() {
@@ -1331,29 +1492,32 @@ mod tests {
         }
     }
 
-    fn test_radio(max: usize) -> (Arc<Hub>, Radio) {
-        let (hub, _events) = Hub::new(Arc::new(TestStation), crate::hub::IDLE_GRACE);
-        let radio = Radio {
-            hub: hub.clone(),
-            max,
-        };
-        (hub, radio)
-    }
-
-    async fn serve_test(radio: Option<Radio>) -> String {
+    /// Serves the site; `player`: `WEB_LISTENERS_MAX`, or `None` for `WEB_PLAYER=0`.
+    async fn serve_test(radios: Arc<Radios>, player: Option<usize>) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let app = router(
             Arc::new(Stats::default()),
-            test_now(),
+            radios,
             &Site::new("http://localhost", None),
             None,
-            radio,
+            player,
         );
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
         addr
+    }
+
+    /// Waits up to 5 s for `f` to hold.
+    async fn eventually(mut f: impl FnMut() -> bool) -> bool {
+        for _ in 0..100 {
+            if f() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        f()
     }
 
     /// Reads from a `/live` response until `n` bytes came in.
@@ -1381,8 +1545,9 @@ mod tests {
 
     #[tokio::test]
     async fn live_streams_whole_mp3_frames_with_stream_headers() {
-        let (hub, radio) = test_radio(10);
-        let addr = serve_test(Some(radio)).await;
+        let (radios, _) = test_radios();
+        let hub = radios.get(radios.default_index()).hub.clone();
+        let addr = serve_test(radios, Some(10)).await;
         let client = reqwest::Client::new();
         let mut r = client
             .get(format!("http://{addr}/live"))
@@ -1435,8 +1600,9 @@ mod tests {
 
     #[tokio::test]
     async fn live_answers_503_over_the_cap_and_head_never_listens() {
-        let (hub, radio) = test_radio(2);
-        let addr = serve_test(Some(radio)).await;
+        let (radios, opened) = test_radios();
+        let hub = radios.get(radios.default_index()).hub.clone();
+        let addr = serve_test(radios, Some(2)).await;
         let client = reqwest::Client::new();
         let url = format!("http://{addr}/live");
 
@@ -1447,6 +1613,7 @@ mod tests {
         assert!(r.bytes().await.unwrap().is_empty());
         assert_eq!(hub.web_listeners(), 0);
         assert!(!hub.running(), "HEAD opened the upstream");
+        assert_eq!(opened.load(Ordering::SeqCst), 0);
 
         let mut a = client.get(&url).send().await.unwrap();
         let mut b = client.get(&url).send().await.unwrap();
@@ -1474,7 +1641,7 @@ mod tests {
         let text = full.text().await.unwrap();
         assert_eq!(text, LIVE_FULL);
         assert!(text.contains("mesele sunt ocupate"));
-        assert!(!text.to_lowercase().contains("tequila"));
+        assert_eq!(station::named_in(&text), None);
         assert!(text.chars().all(|c| (c as u32) < 0x2000), "no emoji");
         let head = client.head(&url).send().await.unwrap();
         assert_eq!(head.status(), 503);
@@ -1483,7 +1650,8 @@ mod tests {
 
     #[tokio::test]
     async fn live_is_a_404_when_the_player_is_off() {
-        let addr = serve_test(None).await;
+        let (radios, opened) = test_radios();
+        let addr = serve_test(radios, None).await;
         let client = reqwest::Client::new();
         let r = client
             .get(format!("http://{addr}/live"))
@@ -1508,9 +1676,126 @@ mod tests {
             .map(|t| serde_json::from_str(&t).unwrap())
             .unwrap();
         assert_eq!(v["web_listeners"], 0);
+        for path in ["/live/nebunya", "/live/nu-exista"] {
+            let r = client
+                .get(format!("http://{addr}{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 404, "{path}");
+        }
+        assert_eq!(opened.load(Ordering::SeqCst), 0);
     }
 
-    /// Dev preview of the site, with the real radio on `/live`:
+    #[tokio::test]
+    async fn live_per_station_with_one_cap_over_all_and_unknown_ids_404() {
+        let (radios, opened) = test_radios();
+        let addr = serve_test(radios.clone(), Some(2)).await;
+        let client = reqwest::Client::new();
+        let url = |path: &str| format!("http://{addr}{path}");
+        let nebunya = radios.find("nebunya").unwrap();
+        let fm = radios.find("fm").unwrap();
+
+        for path in ["/live/nu-exista", "/live/TEQUILA", "/live/", "/live/a/b"] {
+            let r = client.get(url(path)).send().await.unwrap();
+            assert_eq!(r.status(), 404, "{path}");
+            assert!(r.text().await.unwrap().contains("Masa asta nu există."));
+            let r = client.head(url(path)).send().await.unwrap();
+            assert_eq!(r.status(), 404, "HEAD {path}");
+        }
+        let r = client.head(url("/live/fm")).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        assert_live_headers(&r);
+        assert_eq!(
+            opened.load(Ordering::SeqCst),
+            0,
+            "HEAD and 404s open nothing"
+        );
+
+        // One browser on Nebunya: only Nebunya's hub connects.
+        let mut a = client.get(url("/live/nebunya")).send().await.unwrap();
+        assert_eq!(a.status(), 200);
+        assert_live_headers(&a);
+        let got = read_live(&mut a, 2000).await;
+        assert!(crate::mp3::Header::parse(&got).is_some());
+        assert_eq!(radios.get(nebunya).hub.web_listeners(), 1);
+        assert_eq!(radios.get(radios.default_index()).hub.web_listeners(), 0);
+        assert_eq!(radios.active(), 1);
+        assert_eq!(opened.load(Ordering::SeqCst), 1);
+
+        // `/live` is the default station; the cap counts both.
+        let mut b = client.get(url("/live")).send().await.unwrap();
+        read_live(&mut b, 400).await;
+        assert_eq!(radios.web_listeners(), 2);
+        let full = client.get(url("/live/fm")).send().await.unwrap();
+        assert_eq!(full.status(), 503, "WEB_LISTENERS_MAX is over all stations");
+        assert_eq!(
+            client.head(url("/live/fm")).send().await.unwrap().status(),
+            503
+        );
+        assert_eq!(radios.get(fm).hub.web_listeners(), 0);
+        assert!(
+            !radios.get(fm).hub.running(),
+            "a refused browser opens nothing"
+        );
+        assert_eq!(opened.load(Ordering::SeqCst), 2);
+
+        // A browser leaving gives its seat back.
+        drop(a);
+        assert!(eventually(|| radios.web_listeners() == 1).await);
+        let mut c = client.get(url("/live/fm")).send().await.unwrap();
+        assert_eq!(c.status(), 200);
+        read_live(&mut c, 400).await;
+        assert_eq!(radios.get(fm).hub.web_listeners(), 1);
+    }
+
+    #[tokio::test]
+    async fn api_now_reads_memory_only_and_never_connects() {
+        let (radios, opened) = test_radios();
+        let addr = serve_test(radios.clone(), Some(10)).await;
+        let client = reqwest::Client::new();
+        // Nobody listens: every station null, and no request opens anything.
+        for _ in 0..50 {
+            for path in ["/api/now", "/api/stats", "/api/dedications", "/"] {
+                let r = client
+                    .get(format!("http://{addr}{path}"))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(r.status(), 200, "{path}");
+            }
+        }
+        let v: serde_json::Value = client
+            .get(format!("http://{addr}/api/now"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .map(|t| serde_json::from_str(&t).unwrap())
+            .unwrap();
+        assert!(v["song"].is_null());
+        let all = v["stations"].as_object().unwrap();
+        assert_eq!(all.len(), station::all().len());
+        assert!(all.values().all(serde_json::Value::is_null));
+        assert_eq!(opened.load(Ordering::SeqCst), 0);
+        assert_eq!(radios.active(), 0);
+
+        // A browser on Nebunya: its song shows (from the stream's metadata), the others
+        // stay null, the default station's `song` too.
+        let mut r = client
+            .get(format!("http://{addr}/live/nebunya"))
+            .send()
+            .await
+            .unwrap();
+        read_live(&mut r, 400).await;
+        let v: serde_json::Value = serde_json::from_str(&radios.now_body()).unwrap();
+        assert_eq!(v["stations"]["nebunya"], "Artist nebunya - Song");
+        assert!(v["stations"]["tequila"].is_null() && v["song"].is_null());
+        assert_eq!(opened.load(Ordering::SeqCst), 1);
+    }
+
+    /// Dev preview of the site, with the real stations on `/live` and `/live/<id>`:
     /// `PREVIEW_SECS=120 cargo test preview_site -- --ignored`, then open
     /// http://127.0.0.1:18080/ (`PREVIEW_PORT` picks another port). Every answer carries
     /// `Access-Control-Allow-Origin: *` here, and only here: a page served from another
@@ -1533,19 +1818,21 @@ mod tests {
             .await
             .unwrap();
         let client = crate::player::http_client().unwrap();
-        let (hub, _events) = Hub::new(
+        // Every station on its real stream, as in production (one connection each, only
+        // while a browser plays it).
+        let (radios, _events) = Radios::new(station::all(), 0, crate::hub::IDLE_GRACE, |s| {
             Arc::new(crate::upstream::HttpMp3::new(
                 client.clone(),
                 crate::upstream::OpusSettings::default(),
-            )),
-            crate::hub::IDLE_GRACE,
-        );
+                s,
+            )) as Arc<dyn crate::hub::Source>
+        });
         let app = router(
             stats,
-            Arc::new(NowCache::new(client)),
+            Arc::new(radios),
             &Site::new(&format!("http://127.0.0.1:{port}"), None),
             Some(Arc::new(FakeLive::demo())),
-            Some(Radio { hub, max: 100 }),
+            Some(100),
         )
         .layer(axum::middleware::map_response(|mut r: Response| async {
             r.headers_mut().insert(
@@ -1554,7 +1841,7 @@ mod tests {
             );
             r
         }));
-        println!("preview on http://127.0.0.1:{port}/ (radio: /live) for {secs} s");
+        println!("preview on http://127.0.0.1:{port}/ (radio: /live, /live/<id>) for {secs} s");
         let _ = tokio::time::timeout(Duration::from_secs(secs), axum::serve(listener, app)).await;
     }
 }

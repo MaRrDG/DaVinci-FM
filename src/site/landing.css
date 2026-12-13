@@ -1,7 +1,7 @@
 /* Landing page: the station (player), the dedications on the rug, the menu as a tracklist,
    the rules, the mini-player bar and the passing cars. */
 body.bar-on{padding-bottom:var(--bar-h)}
-.no-radio .play,.no-radio .vol,.no-radio .now .eq{display:none}
+.no-radio .play,.no-radio .vol,.no-radio .now .eq,.no-radio .cumetrii{display:none}
 [data-player=idle] .glow,[data-player=error] .glow{opacity:.75}
 
 /* ---------- station: the player is the hero ---------- */
@@ -48,9 +48,20 @@ input[type=range]::-moz-range-thumb{width:12px;height:12px;border:0;border-radiu
 input[type=range]:hover::-webkit-slider-runnable-track,input[type=range]:focus-visible::-webkit-slider-runnable-track{background:linear-gradient(to right,var(--gold) var(--fill),rgba(255,255,255,.2) var(--fill))}
 input[type=range]:hover::-webkit-slider-thumb,input[type=range]:focus-visible::-webkit-slider-thumb{opacity:1}
 
+/* station picker: "Ce cumetrie vrei?", one chip per station, the chosen one gold */
+.cumetrii{margin-top:1.5rem}
+.cum-h{margin:0 0 .6rem;font-size:.95rem;font-weight:700;letter-spacing:0;color:var(--muted)}
+.cum{list-style:none;margin:0;padding:0;display:flex;flex-wrap:wrap;gap:.45rem}
+.cum-b{border:1px solid rgba(255,236,200,.16);background:rgba(255,236,200,.05);color:var(--text);border-radius:999px;
+  padding:.38rem .85rem;font-size:.9rem;font-weight:600;line-height:1.2;white-space:nowrap;cursor:pointer;
+  transition:background-color .15s,border-color .15s,color .15s}
+.cum-b:hover{border-color:rgba(232,184,79,.6);background:rgba(232,184,79,.1)}
+.cum-b[aria-pressed=true]{background:var(--gold);border-color:var(--gold);color:#000}
+.on-air{margin:0;font-size:.88rem;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.on-air .js-station{color:var(--gold);font-weight:700}
 /* now playing */
 .now{margin-top:1.75rem;padding-top:1.5rem;border-top:1px solid var(--line);display:grid;grid-template-columns:auto 1fr;gap:.2rem 1rem;align-items:center}
-.now .eq{grid-row:1/3}
+.now .eq{grid-row:1/4}
 .song{margin:0;font-weight:700;font-size:1.15rem;letter-spacing:-.01em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .crowd{margin:0;color:var(--muted);font-size:.95rem;min-height:1.4em}
 .status{grid-column:1/-1;margin:.6rem 0 0;font-size:.95rem;color:var(--gold)}
@@ -210,7 +221,7 @@ section.block{padding:clamp(3.5rem,8vw,6.5rem) 0 0}
 .bar-sub{margin:0;font-size:.8rem;line-height:1.35;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .bar-status{color:var(--gold)}
 .bar-status:empty{display:none}
-.bar-status:not(:empty)~.js-crowd{display:none}
+.bar-status:not(:empty)~.bar-station{display:none}
 .bar-vol{margin-left:auto}
 .bar-vol input[type=range]{width:96px}
 .bar-pill{height:34px;padding:0 1rem;font-size:.88rem}
@@ -261,6 +272,8 @@ section.block{padding:clamp(3.5rem,8vw,6.5rem) 0 0}
   .controls .vol{margin-left:0;width:100%}
   .controls .vol input[type=range]{flex:1;width:auto}
   .controls .pill-lg{flex:1}
+  .cum{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;margin:0 calc(-1 * var(--pad));padding:0 var(--pad) .2rem;scroll-padding:0 var(--pad)}
+  .cum::-webkit-scrollbar{display:none}
   .queue li{padding:.75rem .6rem;grid-template-columns:40px 1fr;gap:.1rem .8rem}
   .queue .tile{grid-row:1/4;width:40px;height:40px;font-size:1rem}
   .queue .what{grid-column:2}

@@ -1,0 +1,26 @@
+# The stations DaVinci FM relays ("cumetrii"), compiled into the binary (src/station.rs).
+#
+# One station per line:   id | name | url[, mirror, ...]
+#
+# - id: lower-case letters, digits and hyphens (1 to 32); it is the `/radio cumetrie:` value,
+#   the website's /live/<id> path and what the state file remembers per server. Do not rename
+#   an id lightly: servers that chose it fall back to the default station.
+# - name: shown in Discord (choice list, /acum, the Live message), on the website and in the
+#   Terms of Service (1 to 100 characters). Station names appear nowhere else in the code.
+# - url: the MP3 stream (HTTP or HTTPS; MP3 only, an AAC stream does not play). Extra URLs
+#   after commas are mirrors, tried in turn when the previous one fails.
+#
+# The first line is the default station (DEFAULT_STATION overrides it). The order here is the
+# order everywhere. To add or remove a station, edit its line, rebuild and restart.
+tequila | Radio Tequila | https://ssl.servereradio.ro/7000/stream, http://asculta.radiotequila.ro:7000/, http://live.radiotequila.ro:7000/, http://live2.radiotequila.ro:7000/
+nebunya | Radio Nebunya | https://ssl.servereradio.ro/7575/stream
+unu | Radio 1 Manele | https://ssl.omegahost.ro/8000/stream
+hitfm | Radio HiT FM Manele | https://live.radiohitfm.net/8989/stream
+stil | Radio Stil Manele | https://mp3.radiostill.ro/8888/stream
+bubuiala | Radio Bubuiala Manele | https://ssl.omegahost.ro/8022/stream
+flo | Radio Flo Manele | https://live.radioflomanele.ro/8084/stream
+# dizo | Radio DizoManele | https://ssl.radios.show:8060/stream
+#   Off: this server sends AAC (audio/aacp), not MP3, and the bot plays MP3 only.
+vechi | Radio Manele Vechi RO | https://ssl.omegahost.ro/9000/stream
+trapanele | Radio Trapanele | https://ssl.omegahost.ro/8132/stream
+fm | FM Radio Manele | https://ssl.servereradio.ro/8054/stream

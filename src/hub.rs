@@ -146,6 +146,18 @@ impl Tap {
         Some(self.decode_until.is_some_and(|t| now < t))
     }
 
+    /// The song now playing, already cleaned (`title::clean`); `None` when the station
+    /// sends nothing usable. Read by `/acum`, the Live messages and `/api/now`, from memory.
+    pub fn set_title(&mut self, title: Option<String>) {
+        let Some((shared, epoch)) = &self.target else {
+            return;
+        };
+        let mut state = lock(&shared.state);
+        if state.epoch == *epoch {
+            state.title = title.map(Arc::from);
+        }
+    }
+
     /// Bytes skipped without finding MP3 frames, since the last frame.
     pub fn unsynced(&self) -> usize {
         self.framer.unsynced()
@@ -157,6 +169,16 @@ impl Tap {
 pub trait Source: Send + Sync + 'static {
     /// Returns when the stream is over; an endless radio stream ending is always a failure.
     async fn run(&self, mirror: usize, sink: Sink) -> Result<(), String>;
+
+    /// How many mirrors there are to rotate through.
+    fn mirrors(&self) -> usize {
+        1
+    }
+
+    /// The mirror as the logs name it.
+    fn describe(&self, mirror: usize) -> String {
+        format!("mirror {mirror}")
+    }
 }
 
 /// Tells an initial or catch-up burst (audio arriving faster than real time) from live
@@ -218,6 +240,8 @@ struct State {
     running: bool,
     /// Bumped per upstream connection; frames from an older connection are ignored.
     epoch: u64,
+    /// The current song (ICY metadata of the running connection), cleaned.
+    title: Option<Arc<str>>,
 }
 
 struct Shared {
@@ -370,6 +394,8 @@ pub struct Hub {
     events: mpsc::UnboundedSender<HubEvent>,
     grace: Duration,
     mirror: AtomicUsize,
+    /// After giving up, no new connection before this instant.
+    dead_until: StdMutex<Option<tokio::time::Instant>>,
 }
 
 impl Hub {
@@ -388,6 +414,7 @@ impl Hub {
             events,
             grace,
             mirror: AtomicUsize::new(0),
+            dead_until: StdMutex::new(None),
         });
         (hub, rx)
     }
@@ -446,6 +473,16 @@ impl Hub {
         lock(&self.shared.state).tee.len()
     }
 
+    /// The song playing now, from the running connection's metadata; `None` while nobody
+    /// listens (no connection) or when the station sends nothing usable. Never connects.
+    pub fn title(&self) -> Option<String> {
+        let state = lock(&self.shared.state);
+        state
+            .running
+            .then(|| state.title.as_deref().map(str::to_owned))
+            .flatten()
+    }
+
     /// Whether the upstream task has to be started (it was not running).
     fn mark_running(state: &mut State) -> bool {
         let start = !state.running;
@@ -466,16 +503,16 @@ impl Hub {
         lock(&self.shared.state).subs.len()
     }
 
-    /// Whether the upstream task is alive.
-    #[cfg(test)]
+    /// Whether the upstream task is alive (somebody listens, or did within the grace).
     pub fn running(&self) -> bool {
         lock(&self.shared.state).running
     }
 
     async fn supervise(self: Arc<Self>) {
-        info!("hub: first listener, opening the upstream");
+        let first = self.source.describe(self.mirror.load(Ordering::Relaxed));
+        info!(upstream = %first, "hub: first listener, opening the upstream");
         tokio::select! {
-            () = self.wait_idle() => info!("hub: no listeners left, upstream closed"),
+            () = self.wait_idle() => info!(upstream = %first, "hub: no listeners left, upstream closed"),
             () = self.run_upstream() => {}
         }
     }
@@ -495,6 +532,7 @@ impl Hub {
                 if state.subs.is_empty() && state.tee.is_empty() {
                     state.running = false;
                     state.epoch += 1;
+                    state.title = None;
                     state.tee.forget_recent();
                     return;
                 }
@@ -503,13 +541,23 @@ impl Hub {
     }
 
     /// Connects, reconnects with backoff over the mirrors, and returns after giving up.
+    /// A station given up on less than [`station::DEAD_FOR`] ago is not contacted again
+    /// before that time is up, however many listeners ask for it meanwhile.
     async fn run_upstream(&self) {
+        let dead_until = *lock(&self.dead_until);
+        if let Some(until) = dead_until.filter(|t| *t > tokio::time::Instant::now()) {
+            info!(upstream = %self.source.describe(self.mirror.load(Ordering::Relaxed)),
+                wait = ?until.saturating_duration_since(tokio::time::Instant::now()),
+                "hub: station gave up recently, waiting before reconnecting");
+            tokio::time::sleep_until(until).await;
+        }
         let mut failures = 0u32;
         loop {
             let mirror = self.mirror.load(Ordering::Relaxed);
             let epoch = {
                 let mut state = lock(&self.shared.state);
                 state.epoch += 1;
+                state.title = None;
                 state.tee.forget_recent();
                 state.epoch
             };
@@ -528,29 +576,33 @@ impl Hub {
                 decode_until: None,
             });
 
-            let url = station::mirror(mirror);
-            debug!(url, "hub: connecting");
+            let url = self.source.describe(mirror);
+            debug!(%url, "hub: connecting");
             let started = tokio::time::Instant::now();
             let result = self.source.run(mirror, sink).await;
             let healthy = started.elapsed() >= HEALTHY_AFTER;
 
             failures = station::failures_after(failures, healthy);
             let reason = result.err().unwrap_or_else(|| "stream ended".to_owned());
+            self.mirror.store(
+                (mirror + 1) % self.source.mirrors().max(1),
+                Ordering::Relaxed,
+            );
             if failures >= MAX_FAILURES {
-                warn!(url, failures, %reason, "hub: stream unavailable, giving up");
+                warn!(%url, failures, %reason, "hub: stream unavailable, giving up");
+                *lock(&self.dead_until) = Some(tokio::time::Instant::now() + station::DEAD_FOR);
                 let mut state = lock(&self.shared.state);
                 state.subs.clear(); // closes every subscriber
                 state.tee.close_all(); // ends every web listener's response
                 state.running = false;
                 state.epoch += 1;
+                state.title = None;
                 drop(state);
                 let _ = self.events.send(HubEvent::GaveUp);
                 return;
             }
-            self.mirror
-                .store(station::next_index(mirror), Ordering::Relaxed);
-            let delay = station::backoff(failures);
-            warn!(url, failures, %reason, retry_in = ?delay, "hub: upstream lost, reconnecting");
+            let delay = station::backoff(failures, crate::i18n::random());
+            warn!(%url, failures, %reason, retry_in = ?delay, "hub: upstream lost, reconnecting");
             tokio::time::sleep(delay).await;
         }
     }
@@ -719,6 +771,10 @@ mod tests {
             lock(&self.tried).push(mirror);
             tokio::time::sleep(self.lasts).await;
             Err("boom".to_owned())
+        }
+
+        fn mirrors(&self) -> usize {
+            3
         }
     }
 
@@ -952,21 +1008,29 @@ mod tests {
         assert_eq!(events.recv().await, Some(HubEvent::GaveUp));
         assert_eq!(web_read(&mut web), None, "web response ended");
         assert_eq!(hub.web_listeners(), 0);
-        // Five attempts over all mirrors, with the 2 s, 5 s, 10 s, 10 s backoff between.
+        // Five attempts over all mirrors, with a doubling backoff between them (2, 4, 8,
+        // 16 s, each with up to 25% jitter either way).
         assert_eq!(*lock(&source.tried), [0, 1, 2, 0, 1]);
         let took = started.elapsed();
         assert!(
-            took >= Duration::from_secs(27) && took < Duration::from_secs(29),
+            took >= Duration::from_millis(22_500 + 500)
+                && took <= Duration::from_millis(37_500 + 500),
             "{took:?}"
         );
         assert!(!hub.running());
         assert_eq!(hub.subscribers(), 0);
         assert_eq!(sub.pull(), Pull::Closed);
 
-        // A later listener gets a fresh start.
+        // A listener asking again at once: the hub runs (silence) but leaves the dead
+        // station alone for a minute before the next attempt.
         let _again = hub.subscribe();
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(hub.running());
+        tokio::time::sleep(station::DEAD_FOR - Duration::from_secs(5)).await;
+        assert_eq!(lock(&source.tried).len(), 5, "no attempt while it is dead");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(lock(&source.tried).len(), 6, "tried again after a minute");
+        assert_eq!(lock(&source.tried)[5], 2, "on the next mirror");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1080,10 +1144,22 @@ mod tests {
         tokio::time::sleep(grace + Duration::from_millis(50)).await;
         assert_eq!(tap.push(&test_frame(false, 0)), Some(false));
 
-        // Nobody left: the upstream stops and this connection's tap is stale.
+        // The song comes from the connection's metadata and is read from memory.
+        assert_eq!(hub.title(), None);
+        tap.set_title(Some("Nicolae Guta - Anii mei".to_owned()));
+        assert_eq!(hub.title().as_deref(), Some("Nicolae Guta - Anii mei"));
+        tap.set_title(None);
+        assert_eq!(hub.title(), None, "a jingle clears it");
+        tap.set_title(Some("A - B".to_owned()));
+
+        // Nobody left: the upstream stops, the song is forgotten and this connection's
+        // tap is stale.
         drop(web);
         tokio::time::sleep(grace * 2).await;
         assert!(!hub.running());
+        assert_eq!(hub.title(), None);
+        tap.set_title(Some("C - D".to_owned()));
+        assert_eq!(hub.title(), None, "a stale connection cannot set it");
         assert_eq!(tap.push(&test_frame(false, 0)), None);
     }
 

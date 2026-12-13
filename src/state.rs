@@ -1,9 +1,10 @@
 //! Small persistent state (`STATE_FILE`, a JSON file): what survives a restart.
 //!
 //! Per guild: where the bot was playing (voice and text channel), the volume and whether
-//! dedications and sound effects are on. Written atomically (temp file + rename) on every
-//! change. A missing, corrupt or unwritable file only costs persistence: the bot logs a
-//! warning and carries on with what it has in memory.
+//! dedications and sound effects are on, and the station (`/radio cumetrie:`) it last chose.
+//! Written atomically (temp file + rename) on every change. A missing, corrupt or unwritable
+//! file only costs persistence: the bot logs a warning and carries on with what it has in
+//! memory.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -33,6 +34,9 @@ struct GuildState {
     dedications: bool,
     #[serde(default = "yes")]
     effects: bool,
+    /// The station last chosen here (an id from stations.txt).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    station: Option<String>,
 }
 
 fn default_volume() -> u16 {
@@ -50,6 +54,7 @@ impl Default for GuildState {
             volume: DEFAULT_VOLUME,
             dedications: true,
             effects: true,
+            station: None,
         }
     }
 }
@@ -197,6 +202,16 @@ impl Store {
 
     pub fn set_effects(&self, guild: u64, on: bool) {
         self.update(guild, |g| g.effects = on);
+    }
+
+    /// The station (`stations.txt` id) this guild last chose; `None` before its first
+    /// choice (and in files from before there were several stations).
+    pub fn station(&self, guild: u64) -> Option<String> {
+        self.get(guild).station
+    }
+
+    pub fn set_station(&self, guild: u64, id: &str) {
+        self.update(guild, |g| g.station = Some(id.to_owned()));
     }
 
     pub fn playing(&self, guild: u64) -> Option<Playing> {
@@ -359,6 +374,33 @@ mod tests {
         // Files from before /efect: effects on.
         assert!(store.effects(5) && store.effects(6));
         assert_eq!(store.volume(6), 20);
+    }
+
+    #[test]
+    fn station_choice_persists_and_old_files_have_none() {
+        let dir = TempDir::new("station");
+        // A file from before stations could be chosen.
+        std::fs::write(
+            dir.file(),
+            r#"{"version":1,"guilds":{"5":{"playing":{"voice_channel":10,"text_channel":11},"volume":70}}}"#,
+        )
+        .unwrap();
+        let store = Store::open(&dir.file());
+        assert_eq!(store.station(5), None, "old files: the default station");
+        assert_eq!(store.volume(5), 70);
+        store.set_station(5, "nebunya");
+        store.set_station(6, "fm");
+        store.clear_playing(5);
+        drop(store);
+        let store = Store::open(&dir.file());
+        // Kept across a restart and after the session ended, like the volume.
+        assert_eq!(store.station(5).as_deref(), Some("nebunya"));
+        assert_eq!(store.station(6).as_deref(), Some("fm"));
+        assert_eq!(store.playing(5), None);
+        let json = std::fs::read_to_string(dir.file()).unwrap();
+        assert!(json.contains("\"station\": \"nebunya\""), "{json}");
+        store.remove_guild(6);
+        assert_eq!(Store::open(&dir.file()).station(6), None);
     }
 
     #[test]

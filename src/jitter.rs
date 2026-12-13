@@ -222,9 +222,9 @@ pub fn run_bench(secs: u64) -> ExitCode {
 
 /// CPU time used so far, split the way the OS reports it.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct CpuTimes {
-    user: Duration,
-    sys: Duration,
+pub(crate) struct CpuTimes {
+    pub(crate) user: Duration,
+    pub(crate) sys: Duration,
 }
 
 impl CpuTimes {
@@ -260,7 +260,7 @@ fn parse_proc_stat(line: &str) -> Option<(&str, CpuTimes)> {
 
 /// CPU time of the whole process.
 #[cfg(target_os = "linux")]
-fn process_cpu() -> Option<CpuTimes> {
+pub(crate) fn process_cpu() -> Option<CpuTimes> {
     let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
     parse_proc_stat(&stat).map(|(_, times)| times)
 }
@@ -285,7 +285,7 @@ fn pacer_threads_cpu() -> Option<CpuTimes> {
 
 /// CPU time of the whole process.
 #[cfg(windows)]
-fn process_cpu() -> Option<CpuTimes> {
+pub(crate) fn process_cpu() -> Option<CpuTimes> {
     use std::ffi::c_void;
 
     #[repr(C)]
@@ -329,7 +329,7 @@ fn process_cpu() -> Option<CpuTimes> {
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
-fn process_cpu() -> Option<CpuTimes> {
+pub(crate) fn process_cpu() -> Option<CpuTimes> {
     None
 }
 

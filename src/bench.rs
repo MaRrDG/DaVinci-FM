@@ -48,7 +48,8 @@ pub fn run(secs: u64) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Reads about `secs` seconds of the station's MP3 from the first mirror that answers.
+/// Reads about `secs` seconds of the first station's MP3 from the first mirror that answers
+/// (without metadata: no `Icy-MetaData` header, so the bytes are pure MP3).
 fn capture(secs: u64) -> Result<Vec<u8>, String> {
     let want = secs as usize * MP3_BYTES_PER_SEC;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -58,10 +59,10 @@ fn capture(secs: u64) -> Result<Vec<u8>, String> {
     runtime.block_on(async {
         let client = crate::player::http_client().map_err(|e| format!("client: {e}"))?;
         let mut last = String::from("no mirrors");
-        for url in station::MIRRORS {
+        for url in &station::all()[0].urls {
             let read = async {
                 let mut response = client
-                    .get(*url)
+                    .get(url.as_str())
                     .send()
                     .await
                     .and_then(reqwest::Response::error_for_status)

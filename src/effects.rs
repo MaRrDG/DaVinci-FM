@@ -272,7 +272,7 @@ fn check_file(file: &str) -> Result<(), String> {
 }
 
 /// A label as Discord's choice list shows it: 1 to 100 characters, no emoji, no control
-/// characters, and never the source station's name.
+/// characters, and never a station's name.
 pub fn check_label(label: &str) -> Result<(), String> {
     let n = label.chars().count();
     if !(1..=LABEL_MAX_CHARS).contains(&n) {
@@ -284,8 +284,12 @@ pub fn check_label(label: &str) -> Result<(), String> {
     {
         return Err(format!("label {label:?} has emoji or hidden characters"));
     }
-    if label.to_lowercase().contains("tequila") {
-        return Err("label names the source station".to_owned());
+    let lower = label.to_lowercase();
+    if crate::station::all()
+        .iter()
+        .any(|s| lower.contains(&s.name.to_lowercase()))
+    {
+        return Err("label names a station".to_owned());
     }
     Ok(())
 }
@@ -593,7 +597,7 @@ mod tests {
         let effects = Effects::load(&shipped_dir());
         for e in effects.list() {
             assert!(!e.label.chars().any(is_emoji), "emoji in {}", e.label);
-            assert!(!e.label.to_lowercase().contains("tequila"), "{}", e.label);
+            assert_eq!(crate::station::named_in(&e.label), None, "{}", e.label);
             assert!((1..=100).contains(&e.label.chars().count()));
             assert!(e.id.len() <= 50);
         }

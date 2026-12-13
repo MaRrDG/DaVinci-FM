@@ -40,9 +40,15 @@
 </div>
 </div>
 <p class="cta-note">Intrarea e liberă. Garderoba la fel.</p>
+<div class="cumetrii">
+<h2 class="cum-h" id="cum-h">Ce cumetrie vrei?</h2>
+<ul class="cum" id="cumetrii" data-default="{{DEFAULT_STATION}}" aria-labelledby="cum-h">
+{{STATIONS}}</ul>
+</div>
 <div class="now">
 <div class="eq" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
-<p class="song js-song" aria-live="polite">Manele non-stop · LIVE</p>
+<p class="on-air">La cumetria <span class="js-station">{{DEFAULT_STATION_NAME}}</span></p>
+<p class="song js-song" aria-live="polite">{{DEFAULT_STATION_NAME}}</p>
 <p class="crowd js-crowd"></p>
 <p class="status js-status" role="status"></p>
 </div>
@@ -84,7 +90,7 @@
 </div>
 <div class="tracks-head" aria-hidden="true"><span>#</span><span>Comandă</span><span>Ce primești</span><span></span></div>
 <ol class="tracks">
-<li><span class="n"><span>1</span><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg></span><span class="cmd"><code>/radio</code></span><span class="desc">Gratis. Valoare inestimabilă.</span><button class="copy" type="button" data-cmd="/radio">Copiază<span class="sr"> /radio</span></button></li>
+<li><span class="n"><span>1</span><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg></span><span class="cmd"><code>/radio</code></span><span class="desc">Gratis. Valoare inestimabilă. Cu <b>cumetrie:</b> alegi postul.</span><button class="copy" type="button" data-cmd="/radio">Copiază<span class="sr"> /radio</span></button></li>
 <li><span class="n"><span>2</span><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg></span><span class="cmd"><code>/stop</code></span><span class="desc">Doar dacă sună nevasta.</span><button class="copy" type="button" data-cmd="/stop">Copiază<span class="sr"> /stop</span></button></li>
 <li><span class="n"><span>3</span><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg></span><span class="cmd"><code>/acum</code></span><span class="desc">Ca să știi ce ceri la dedicație.</span><button class="copy" type="button" data-cmd="/acum">Copiază<span class="sr"> /acum</span></button></li>
 <li><span class="n"><span>4</span><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg></span><span class="cmd"><code>/volum</code></span><span class="desc">Până bat vecinii în țeavă.</span><button class="copy" type="button" data-cmd="/volum">Copiază<span class="sr"> /volum</span></button></li>
@@ -108,7 +114,7 @@
 <ol class="rules">
 <li><span>Adaugi botul pe server. Butonul alb de sus, nu altul.</span></li>
 <li><span>Intri pe un canal de voce. Cu gașca, că singur nu e chef.</span></li>
-<li><span>Scrii <code>/radio</code>. Botul vine după tine și dă drumul la muzică.</span></li>
+<li><span>Scrii <code>/radio</code>. Botul vine după tine și dă drumul la muzică. Cu <code>cumetrie</code> alegi postul, oricând, fără să plece de pe canal.</span></li>
 <li><span>Vrei să saluți pe cineva? Din canalul de voce scrii <code>/dedicatie</code>, una la 2 minute. {{WHERE_SHOWN}} Trece întâi pe la filtru: fără înjurături, fără linkuri, fără reclame. Ce nu trece de filtru nu se citește la microfon.</span></li>
 <li><span>Efecte sonore cu <code>/efect</code>, tot din canalul de voce: unul pe rând, apoi 30 de secunde de pauză pe server și un minut de persoană. Localul e de lux, nu bâlci.</span></li>
 <li><span>Te-ai rătăcit prin meniu? <code>/ajutor</code> și vine ospătarul.</span></li>
@@ -123,8 +129,8 @@
 <div class="bar-in">
 <img class="bar-art" src="/logo.jpg" width="40" height="40" alt="">
 <div class="bar-meta">
-<p class="bar-song"><span class="bar-live" aria-hidden="true"></span><span class="js-song">Manele non-stop · LIVE</span></p>
-<p class="bar-sub"><span class="bar-status js-bar-status"></span><span class="js-crowd">Live, direct pe Discord și aici.</span></p>
+<p class="bar-song"><span class="bar-live" aria-hidden="true"></span><span class="js-song">{{DEFAULT_STATION_NAME}}</span></p>
+<p class="bar-sub"><span class="bar-status js-bar-status"></span><span class="bar-station">La cumetria <span class="js-station">{{DEFAULT_STATION_NAME}}</span></span></p>
 </div>
 <div class="vol bar-vol">
 <button class="mute js-mute" type="button" aria-label="Fără sonor" aria-pressed="false">

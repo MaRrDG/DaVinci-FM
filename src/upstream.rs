@@ -19,7 +19,9 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::hub::{Frame, Sink, Source, FRAME_SAMPLES, SAMPLE_RATE};
-use crate::station;
+use crate::icy::Demux;
+use crate::station::Station;
+use crate::title;
 
 /// Interleaved stereo samples in one 20 ms frame.
 const FRAME_LEN: usize = FRAME_SAMPLES * 2;
@@ -271,15 +273,20 @@ impl Read for ChannelReader {
     }
 }
 
-/// The station's HTTP stream.
+/// One station's HTTP stream (its URL and mirrors from `stations.txt`).
 pub struct HttpMp3 {
     client: reqwest::Client,
     opus: OpusSettings,
+    station: &'static Station,
 }
 
 impl HttpMp3 {
-    pub fn new(client: reqwest::Client, opus: OpusSettings) -> Self {
-        Self { client, opus }
+    pub fn new(client: reqwest::Client, opus: OpusSettings, station: &'static Station) -> Self {
+        Self {
+            client,
+            opus,
+            station,
+        }
     }
 }
 
@@ -321,29 +328,59 @@ impl Decoding {
 #[async_trait]
 impl Source for HttpMp3 {
     async fn run(&self, mirror: usize, mut sink: Sink) -> Result<(), String> {
-        let url = station::mirror(mirror);
+        let url = self.station.url(mirror);
+        // The song title comes in-band on this same connection (ICY metadata): no other
+        // request is ever made to the station.
         let mut response = self
             .client
             .get(url)
+            .header("Icy-MetaData", "1")
             .send()
             .await
             .and_then(reqwest::Response::error_for_status)
             .map_err(|e| format!("connect: {e}"))?;
-        debug!(url, "upstream connected");
+        let mut icy = Demux::from_header(
+            response
+                .headers()
+                .get("icy-metaint")
+                .and_then(|v| v.to_str().ok()),
+        );
+        debug!(station = %self.station.id, url, metadata = icy.is_some(), "upstream connected");
 
         // Every chunk goes to the web listeners as whole MP3 frames (the tap), and to the
         // decoder while a guild listens. With web listeners only, the decoder thread is
-        // stopped; it starts again, on fresh state, when a guild comes back.
+        // stopped; it starts again, on fresh state, when a guild comes back. Both get the
+        // audio only: the metadata blocks are cut out first.
         let mut tap = sink.take_tap();
         let mut idle_sink = Some(sink);
         let mut decoding: Option<Decoding> = None;
+        let mut audio: Vec<u8> = Vec::new();
+        let mut last_raw: Option<String> = None;
         let network = loop {
             let bytes = match response.chunk().await {
                 Ok(Some(bytes)) => bytes,
                 Ok(None) => break Err("stream ended".to_owned()),
                 Err(e) => break Err(format!("read: {e}")),
             };
-            let Some(decode) = tap.push(&bytes) else {
+            let chunk: &[u8] = match icy.as_mut() {
+                Some(demux) => {
+                    audio.clear();
+                    if let Some(raw) = demux.push(&bytes, &mut audio) {
+                        if last_raw.as_deref() != Some(raw.as_str()) {
+                            let clean = title::clean(&raw, self.station);
+                            debug!(station = %self.station.id, raw = %raw, shown = ?clean, "stream title");
+                            tap.set_title(clean);
+                            last_raw = Some(raw);
+                        }
+                    }
+                    &audio
+                }
+                None => &bytes,
+            };
+            if chunk.is_empty() {
+                continue;
+            }
+            let Some(decode) = tap.push(chunk) else {
                 break Ok(()); // a newer connection took over, or the hub stopped
             };
             if tap.unsynced() > MAX_UNSYNCED {
@@ -354,20 +391,20 @@ impl Source for HttpMp3 {
                     Some(d) => d,
                     None => match idle_sink.take() {
                         Some(sink) => {
-                            debug!("hub: decoder started");
+                            debug!(station = %self.station.id, "hub: decoder started");
                             decoding.insert(Decoding::start(sink, self.opus))
                         }
                         None => break Ok(()),
                     },
                 };
-                if d.tx.send(bytes.to_vec()).await.is_err() {
+                if d.tx.send(chunk.to_vec()).await.is_err() {
                     break Ok(()); // the decoder stopped; its result says why
                 }
             } else if let Some(d) = decoding.take() {
                 // Its "stream ended" is ours: nothing to report.
                 let (_, sink) = d.finish().await?;
                 idle_sink = Some(sink);
-                debug!("hub: only web listeners, decoder paused");
+                debug!(station = %self.station.id, "hub: only web listeners, decoder paused");
             }
         };
         let decoded = match decoding {
@@ -378,6 +415,14 @@ impl Source for HttpMp3 {
             (Err(e), _) | (Ok(()), Err(e)) => Err(e),
             (Ok(()), Ok(())) => Ok(()),
         }
+    }
+
+    fn mirrors(&self) -> usize {
+        self.station.urls.len()
+    }
+
+    fn describe(&self, mirror: usize) -> String {
+        format!("{} {}", self.station.id, self.station.url(mirror))
     }
 }
 
@@ -549,7 +594,8 @@ mod tests {
         }
 
         let client = crate::player::http_client().unwrap();
-        let source = Arc::new(HttpMp3::new(client, OpusSettings::default()));
+        let station = &crate::station::all()[0];
+        let source = Arc::new(HttpMp3::new(client, OpusSettings::default(), station));
         let (hub, _events) = Hub::new(source, Duration::from_secs(2));
         let mut web = hub.listen(10).unwrap();
         // Read like a browser does: a listener that stops reading is dropped.
@@ -576,9 +622,9 @@ mod tests {
         assert!(during > 100_000, "web kept streaming: {during} B");
     }
 
-    /// Hits the real mirrors: the hub source must deliver valid 20 ms Opus frames carrying
-    /// 48 kHz stereo audio, at one second of audio per second of wall time once the
-    /// server's connect burst is over.
+    /// Hits the first station's mirrors: the hub source must deliver valid 20 ms Opus
+    /// frames carrying 48 kHz stereo audio, at one second of audio per second of wall time
+    /// once the server's connect burst is over.
     /// Run with `cargo test -- --ignored --nocapture`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore]
@@ -590,8 +636,9 @@ mod tests {
         const SETTLE: Duration = Duration::from_secs(5);
 
         let client = crate::player::http_client().unwrap();
-        for (idx, url) in station::MIRRORS.iter().enumerate() {
-            let source = HttpMp3::new(client.clone(), OpusSettings::default());
+        let station = &crate::station::all()[0];
+        for (idx, url) in station.urls.iter().enumerate() {
+            let source = HttpMp3::new(client.clone(), OpusSettings::default(), station);
             let got: Arc<Mutex<Vec<(Instant, Frame)>>> = Arc::default();
             let sink = {
                 let got = got.clone();
@@ -644,5 +691,103 @@ mod tests {
             assert!(rms > 0.005, "{url}: silence (rms {rms})");
             assert!(top < 1.3, "{url}: clipping (peak {top})");
         }
+    }
+
+    /// Live check of every station in `stations.txt`: one short connection each (first
+    /// URL, `Icy-MetaData: 1`), about 5 s read, the metadata cut out. The audio must be
+    /// whole MP3 frames that decode; the raw and cleaned titles are printed. With
+    /// `LIVE_DUMP_DIR` set, each station's audio is written there as `<id>.mp3` (for
+    /// ffprobe). Run with `cargo test live_every_station_once -- --ignored --nocapture`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore]
+    async fn live_every_station_once() {
+        use crate::mp3::Framer;
+        use std::time::{Duration, Instant};
+
+        let client = crate::player::http_client().unwrap();
+        let dump = std::env::var_os("LIVE_DUMP_DIR").map(std::path::PathBuf::from);
+        let mut failed = Vec::new();
+        for station in crate::station::all() {
+            let url = station.url(0);
+            let started = Instant::now();
+            let result: Result<String, String> = async {
+                let mut r = client
+                    .get(url)
+                    .header("Icy-MetaData", "1")
+                    .send()
+                    .await
+                    .and_then(reqwest::Response::error_for_status)
+                    .map_err(|e| format!("connect: {e}"))?;
+                let header = |k: &str| {
+                    r.headers()
+                        .get(k)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("-")
+                        .to_owned()
+                };
+                let (ctype, metaint) = (header("content-type"), header("icy-metaint"));
+                let mut demux = Demux::from_header(Some(&metaint));
+                let mut audio = Vec::new();
+                let mut wire = 0usize;
+                let mut titles: Vec<String> = Vec::new();
+                while started.elapsed() < Duration::from_secs(5) {
+                    let chunk = tokio::time::timeout(Duration::from_secs(10), r.chunk())
+                        .await
+                        .map_err(|_| "read timed out".to_owned())?
+                        .map_err(|e| format!("read: {e}"))?
+                        .ok_or("stream ended")?;
+                    wire += chunk.len();
+                    match demux.as_mut() {
+                        Some(d) => titles.extend(d.push(&chunk, &mut audio)),
+                        None => audio.extend_from_slice(&chunk),
+                    }
+                }
+                drop(r); // the one connection to this station ends here
+                         // Pure MP3: whole frames from the first header to the end.
+                let mut framer = Framer::new();
+                let frames = framer.push(&audio);
+                let skipped = audio.len() - frames.bytes.len();
+                if frames.count < 50 || skipped > 8 * 1024 {
+                    return Err(format!(
+                        "{} frames, {skipped} of {} bytes not MP3",
+                        frames.count,
+                        audio.len()
+                    ));
+                }
+                if let Some(dir) = &dump {
+                    std::fs::write(dir.join(format!("{}.mp3", station.id)), &frames.bytes)
+                        .map_err(|e| format!("dump: {e}"))?;
+                }
+                let mut pcm = 0usize;
+                let _ = decode_mp3(std::io::Cursor::new(frames.bytes.clone()), |p| {
+                    pcm += p.len();
+                    true
+                });
+                let secs = pcm as f64 / 2.0 / 48_000.0;
+                if secs < 2.0 {
+                    return Err(format!("only {secs:.1} s decoded"));
+                }
+                let shown: Vec<Option<String>> = titles
+                    .iter()
+                    .map(|t| crate::title::clean(t, station))
+                    .collect();
+                Ok(format!(
+                    "{ctype}, icy-metaint {metaint}, {wire} B on the wire, {} B audio \
+                     ({} frames, {skipped} B before the first frame), {secs:.1} s decoded; \
+                     raw titles {titles:?} -> shown {shown:?}",
+                    audio.len(),
+                    frames.count
+                ))
+            }
+            .await;
+            match result {
+                Ok(line) => println!("OK   {:<10} {url}: {line}", station.id),
+                Err(e) => {
+                    println!("FAIL {:<10} {url}: {e}", station.id);
+                    failed.push(station.id.clone());
+                }
+            }
+        }
+        assert!(failed.is_empty(), "failed: {failed:?}");
     }
 }

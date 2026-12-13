@@ -21,13 +21,17 @@ use crate::effects::{self, Effects, Refusal};
 use crate::i18n::{self, Key};
 use crate::moderation;
 use crate::player::{
-    now_embed, DedicateOutcome, EffectOutcome, PlayError, PlayOutcome, Player, VolumeOutcome,
+    now_embed, DedicateOutcome, EffectOutcome, PlayError, PlayOutcome, Played, Player,
+    VolumeOutcome,
 };
+use crate::station;
 use crate::voice;
 
 /// Command and option names, as registered and as dispatched.
 pub mod names {
     pub const RADIO: &str = "radio";
+    /// `/radio`'s station option; its values are station ids from stations.txt.
+    pub const STATION: &str = "cumetrie";
     pub const STOP: &str = "stop";
     pub const NOW: &str = "acum";
     pub const HELP: &str = "ajutor";
@@ -85,11 +89,21 @@ fn effect_command(effects: &Effects) -> CreateCommand {
         .add_option(state_option(Key::OptEffectState))
 }
 
+/// `/radio`: `cumetrie` lists every station of stations.txt (name shown, id sent back).
+/// The file is checked to hold at most 25, Discord's limit on fixed choices.
+fn radio_command() -> CreateCommand {
+    let mut pick = option(CommandOptionType::String, names::STATION, Key::OptStation);
+    for s in station::all() {
+        pick = pick.add_string_choice(s.name.as_str(), s.id.as_str());
+    }
+    command(names::RADIO, Key::CmdRadio).add_option(pick)
+}
+
 /// All slash commands, for registration. Registering them replaces the whole set (bulk
 /// overwrite), so commands no longer listed here disappear.
 pub fn definitions(effects: &Effects) -> Vec<CreateCommand> {
     vec![
-        command(names::RADIO, Key::CmdRadio),
+        radio_command(),
         command(names::STOP, Key::CmdStop),
         command(names::NOW, Key::CmdNow),
         command(names::HELP, Key::CmdHelp),
@@ -513,21 +527,68 @@ async fn radio(
         JoinCheck::Unknown => return edit(ctx, cmd, &i18n::say(Key::CannotCheck, &[])).await,
     };
 
+    // `cumetrie`: a station id from the choices; anything else (an old client, a station
+    // since removed) is refused rather than guessed.
+    let station = match str_option(cmd, names::STATION) {
+        Some(id) => match player.radios().find(id) {
+            Some(i) => Some(i),
+            None => return edit(ctx, cmd, &player.line(guild_id, Key::StationUnknown, &[])).await,
+        },
+        None => None,
+    };
+
     let can_post = can_post_embed(cmd);
     if !can_post {
         debug!(%guild_id, channel = %cmd.channel_id, "no send/embed permission, playing without the Live message");
     }
     let text = match player
-        .play(ctx, guild_id, voice_channel, cmd.channel_id, can_post)
+        .play(
+            ctx,
+            guild_id,
+            voice_channel,
+            cmd.channel_id,
+            can_post,
+            station,
+        )
         .await
     {
-        Ok(PlayOutcome::Started) => at(Key::Started, voice_channel),
-        Ok(PlayOutcome::Moved) => at(Key::Moved, voice_channel),
-        Ok(PlayOutcome::AlreadyPlaying) => at(Key::AlreadyPlaying, voice_channel),
+        Ok(played) => {
+            let name = &player.radios().get(played.station).station.name;
+            radio_reply(&played, voice_channel, name, |key, vars| {
+                player.line(guild_id, key, vars)
+            })
+        }
         Err(PlayError::AtCapacity) => i18n::say(Key::AtCapacity, &[]),
         Err(PlayError::Join) => i18n::say(Key::JoinFailed, &[]),
     };
     edit(ctx, cmd, &text).await
+}
+
+/// `/radio`'s answer: how it joined, then the station ("Cumetria de azi: ..."), or only
+/// the switch when it changed station in the same channel.
+fn radio_reply(
+    played: &Played,
+    voice_channel: ChannelId,
+    station: &str,
+    line: impl Fn(Key, &[(&str, &str)]) -> String,
+) -> String {
+    let c = voice_channel.to_string();
+    let joined = match played.outcome {
+        PlayOutcome::Started => Some(Key::Started),
+        PlayOutcome::Moved => Some(Key::Moved),
+        PlayOutcome::AlreadyPlaying if !played.switched => Some(Key::AlreadyPlaying),
+        PlayOutcome::AlreadyPlaying => None,
+    };
+    let station_key = if played.switched {
+        Key::Switched
+    } else {
+        Key::StationPicked
+    };
+    let station_line = line(station_key, &[("r", station)]);
+    match joined {
+        Some(key) => format!("{}\n{station_line}", line(key, &[("c", &c)])),
+        None => station_line,
+    }
 }
 
 async fn stop(
@@ -1039,7 +1100,7 @@ mod tests {
             assert!(!desc.is_empty() && desc.chars().count() <= 100, "{name}");
             let opts = c["options"].as_array().map_or(0, Vec::len);
             let expected = match name {
-                "volum" => 1,
+                "radio" | "volum" => 1,
                 "dedicatie" => 3,
                 "efect" => 2,
                 _ => 0,
@@ -1053,6 +1114,19 @@ mod tests {
             cmds[0]["description"],
             "Intră în canalul tău de voce și pornește manelele, non-stop"
         );
+
+        // `/radio cumetrie:`: optional, every station of stations.txt in its order.
+        let pick = &cmds[0]["options"][0];
+        assert_eq!(pick["name"], "cumetrie");
+        assert_eq!(pick["description"], "La ce cumetrie mergem? Alege postul.");
+        assert!(pick.get("required").is_none_or(|r| r == false));
+        let choices = pick["choices"].as_array().unwrap();
+        assert_eq!(choices.len(), station::all().len());
+        assert!(choices.len() <= 25, "Discord's limit on fixed choices");
+        for (c, s) in choices.iter().zip(station::all()) {
+            assert_eq!(c["name"], s.name.as_str());
+            assert_eq!(c["value"], s.id.as_str());
+        }
 
         let level = &cmds[4]["options"][0];
         assert_eq!(level["name"], "nivel");
@@ -1142,20 +1216,58 @@ mod tests {
     }
 
     #[test]
+    fn radio_reply_says_how_it_joined_and_the_station() {
+        let line = |key: Key, vars: &[(&str, &str)]| i18n::nth(key, 0, vars);
+        let c = ChannelId::new(42);
+        let played = |outcome, switched| Played {
+            outcome,
+            station: 1,
+            switched,
+        };
+        let started = radio_reply(&played(PlayOutcome::Started, false), c, "Statia X", line);
+        let (joined, station) = started.split_once('\n').unwrap();
+        assert!(joined.contains("<#42>"), "{joined}");
+        assert_eq!(station, "Cumetria de azi: Statia X.");
+
+        // Same channel, other station: only the switch.
+        let switched = radio_reply(
+            &played(PlayOutcome::AlreadyPlaying, true),
+            c,
+            "Statia X",
+            line,
+        );
+        assert_eq!(switched, "Am schimbat cumetria: acum suntem la Statia X.");
+        // Other channel and other station: the move, then the switch.
+        let both = radio_reply(&played(PlayOutcome::Moved, true), c, "Statia X", line);
+        assert!(
+            both.ends_with("\nAm schimbat cumetria: acum suntem la Statia X."),
+            "{both}"
+        );
+        // Nothing changed: already playing, plus which station.
+        let same = radio_reply(
+            &played(PlayOutcome::AlreadyPlaying, false),
+            c,
+            "Statia X",
+            line,
+        );
+        assert!(same.ends_with("\nCumetria de azi: Statia X."), "{same}");
+    }
+
+    #[test]
     fn user_facing_text_has_no_emoji_or_station_name() {
         let info = NowInfo {
+            station: "Statia X".into(),
             song: None,
             volume: 100,
         };
         let mut texts = vec![
             serde_json::to_string(&definitions(&shipped())).unwrap(),
             serde_json::to_string(&help_embed(&cfg())).unwrap(),
-            serde_json::to_string(&live_embed(Some("Song"), "line")).unwrap(),
+            serde_json::to_string(&live_embed("Statia X", Some("Song"), "line")).unwrap(),
             serde_json::to_string(&now_embed(&info)).unwrap(),
             // The effect labels as shipped (also in the definitions above as choices).
             include_str!("../effects/effects.txt").to_owned(),
         ];
-        let checked = texts.len();
         // Source files which hold or build user-facing text (comments aside).
         for source in [include_str!("commands.rs"), include_str!("i18n.rs")] {
             texts.push(
@@ -1173,10 +1285,18 @@ mod tests {
                 "emoji in {t:.80}"
             );
         }
-        for t in &texts[..checked] {
-            assert!(
-                !t.to_lowercase().contains("tequila"),
-                "station named in {t:.80}"
+        // Station names come from stations.txt only: the command definitions carry them as
+        // `cumetrie` choices (from the file); nothing else may name one, source included.
+        for t in texts.iter().skip(1) {
+            assert_eq!(station::named_in(t), None, "station named in {t:.80}");
+        }
+        let defs = &texts[0];
+        for s in station::all() {
+            assert_eq!(
+                defs.matches(&format!("\"{}\"", s.name)).count(),
+                1,
+                "{}",
+                s.name
             );
         }
     }

@@ -3,9 +3,9 @@
 //! the language of the user's client or of the server.
 //!
 //! Tone: the same affectionate manele-TV / club parody as the website
-//! (`src/site/landing.html`). No emoji, nobody real is the butt of a joke, and the source
-//! station is never named. Error texts say what is wrong and what to do first; the joke
-//! comes second.
+//! (`src/site/landing.html`). No emoji, nobody real is the butt of a joke, and no station
+//! is named here: a station name (`{r}`) always comes from `stations.txt`. Error texts say
+//! what is wrong and what to do first; the joke comes second.
 //!
 //! A message is a [`Key`]; each key has a pool of variants and [`say`] picks one at
 //! random. Placeholders (`{c}` channel id, `{n}` number, ...) are filled by the caller.
@@ -27,15 +27,15 @@ keys! {
     // Replies.
     GuildOnly, Cooldown, NotInVoice, Stage, NoPermission, Full, CannotCheck,
     Started, Moved, AlreadyPlaying, AtCapacity, JoinFailed, Stopped,
-    NothingPlaying, NothingPlayingHint,
+    NothingPlaying, NothingPlayingHint, StationPicked, Switched, StationUnknown,
     VolumeLow, VolumeNormal, VolumeLoud, VolumeStored, VolumeNotInChannel, VolumeInvalid,
     // Embeds.
-    LiveTitle, NowSong, NowLine, Footer, VolumeLabel, JokeDedication, AutoLeft, Unavailable,
-    MutedLeave, Kicked,
+    LiveTitle, NowStation, StationOnly, NowLine, Footer, VolumeLabel, JokeDedication,
+    AutoLeft, Unavailable, MutedLeave, Kicked,
     HelpTitle, HelpIntro, HelpMenuTitle, HelpMenu, HelpBill, HelpLinksTitle, HelpLinks,
     HelpFooter,
     // Command registration.
-    CmdRadio, CmdStop, CmdNow, CmdHelp, CmdVolume, OptLevel,
+    CmdRadio, OptStation, CmdStop, CmdNow, CmdHelp, CmdVolume, OptLevel,
     CmdDedication, OptFor, OptMessage, OptState, StateOn, StateOff,
     CmdRemoveDedication, OptWhich, CmdEffect, OptSound, OptEffectState,
     // Owners: removing a dedication.
@@ -134,6 +134,22 @@ impl Key {
 
             NothingPlaying => &["Nu cânt nimic acum."],
 
+            // `{r}`: the station's name, always from stations.txt (never written here).
+            StationPicked => &[
+                "Cumetria de azi: {r}.",
+                "Mergem la cumetria {r}.",
+                "Suntem la cumetria {r}. Darul se dă la intrare.",
+            ],
+
+            Switched => &[
+                "Am schimbat cumetria: acum suntem la {r}.",
+                "Gata, ne-am mutat la cumetria {r}. Masa rămâne aceeași.",
+                "Ne-am mutat la {r}. Aceeași gașcă, altă cumetrie.",
+                "Am luat boxele și am trecut la cumetria {r}. Nașul nici n-a observat.",
+            ],
+
+            StationUnknown => &["Nu știu cumetria asta. Alege una din listă."],
+
             NothingPlayingHint => &[
                 "Nu cânt nimic acum. Pornește radioul cu `/radio`.",
                 "E liniște aici. Scrie `/radio` și se rezolvă.",
@@ -168,7 +184,8 @@ impl Key {
             VolumeInvalid => &["Volumul trebuie să fie între 1 și 150."],
 
             LiveTitle => &["DaVinci FM · Live"],
-            NowSong => &["Acum: {s}"],
+            NowStation => &["Acum la cumetria {r}: {s}"],
+            StationOnly => &["Acum la cumetria {r}."],
             NowLine => &[
                 "Manele non-stop · LIVE",
                 "Manele non-stop, în direct. Titlul nu-l știm, dar e hit.",
@@ -235,7 +252,7 @@ impl Key {
             ],
             HelpMenuTitle => &["Lista de prețuri"],
             HelpMenu => &[
-                "`/radio` · intră în canalul tău de voce și pornește manelele. Gratis. Valoare inestimabilă.\n\
+                "`/radio` · intră în canalul tău de voce și pornește manelele. Cu `cumetrie` alegi postul; tot așa îl schimbi, fără să ies din canal. Gratis. Valoare inestimabilă.\n\
                  `/stop` · oprește muzica și iese din canal. Doar dacă sună nevasta.\n\
                  `/acum` · ce se aude acum. Ca să știi ce ceri la dedicație.\n\
                  `/volum` · volumul pe server, de la 1 la 150. De la șoaptă la nuntă.\n\
@@ -252,7 +269,8 @@ impl Key {
 
             CmdRadio => &["Intră în canalul tău de voce și pornește manelele, non-stop"],
             CmdStop => &["Oprește radioul și iese din canalul de voce"],
-            CmdNow => &["Arată melodia care se aude acum"],
+            OptStation => &["La ce cumetrie mergem? Alege postul."],
+            CmdNow => &["Arată cumetria și melodia care se aude acum"],
             CmdHelp => &["Meniul VIP: comenzi și linkuri"],
             CmdVolume => &["Setează volumul pe acest server (1-150, implicit 100)"],
             OptLevel => &["Volumul în procente, de la 1 la 150"],
@@ -587,7 +605,7 @@ mod tests {
             }
             // A placeholder used by one variant is used by all of them.
             for name in [
-                "{c}", "{n}", "{s}", "{a}", "{t}", "{m}", "{x}", "{e}", "{site}",
+                "{c}", "{n}", "{s}", "{r}", "{a}", "{t}", "{m}", "{x}", "{e}", "{site}",
             ] {
                 if pool.iter().any(|v| v.contains(name)) {
                     assert!(
@@ -619,6 +637,8 @@ mod tests {
             (MutedLeave, 8, 10),
             (Unavailable, 5, 6),
             (Kicked, 4, 5),
+            (StationPicked, 3, 5),
+            (Switched, 3, 5),
         ] {
             let n = key.pool().len();
             assert!((min..=max).contains(&n), "{key:?}: {n} variants");
@@ -694,9 +714,10 @@ mod tests {
     fn no_emoji_and_no_station_name_anywhere() {
         for (what, text) in all_copy() {
             assert!(!has_emoji(text), "emoji in {what}: {text}");
-            let lower = text.to_lowercase();
-            assert!(
-                !lower.contains("tequila"),
+            // Station names come from stations.txt only.
+            assert_eq!(
+                crate::station::named_in(text),
+                None,
                 "station named in {what}: {text}"
             );
         }
@@ -771,6 +792,7 @@ mod tests {
             Key::CmdEffect,
             Key::OptSound,
             Key::OptEffectState,
+            Key::OptStation,
         ] {
             let n = plain(key).chars().count();
             assert!((1..=100).contains(&n), "{key:?}: {n} chars");
@@ -841,7 +863,10 @@ mod tests {
                 .iter()
                 .any(|v| fill(v, &[("c", "42")]) == text));
         }
-        assert_eq!(nth(Key::NowSong, 7, &[("s", "A - B")]), "Acum: A - B");
+        assert_eq!(
+            nth(Key::NowStation, 7, &[("r", "R"), ("s", "A - B")]),
+            "Acum la cumetria R: A - B"
+        );
         assert_eq!(plain(Key::Started), "Am pornit manelele în <#{c}>.");
     }
 

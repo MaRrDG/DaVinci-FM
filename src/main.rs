@@ -1,6 +1,8 @@
-//! DaVinci FM: streams live Radio Tequila into Discord voice channels.
+//! DaVinci FM: streams live manele radio stations into Discord voice channels and to the
+//! website's player.
 
 mod bench;
+mod bench_stations;
 mod commands;
 mod config;
 mod db;
@@ -9,15 +11,17 @@ mod effects;
 mod handler;
 mod hub;
 mod i18n;
+mod icy;
 mod jitter;
 mod live;
 mod moderation;
 mod mp3;
-mod nowplaying;
 mod player;
 mod presence;
+mod radios;
 mod state;
 mod station;
+mod title;
 mod upstream;
 mod voice;
 mod web;
@@ -77,6 +81,17 @@ fn main() -> ExitCode {
             Ok(secs) => jitter::run_bench(secs),
             Err(e) => {
                 eprintln!("usage: davinci-fm --bench-pacer [seconds]: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    // Diagnostic: memory, CPU and network of the stations against the real streams.
+    if std::env::args().nth(1).as_deref() == Some("--bench-stations") {
+        return match bench::parse_secs(std::env::args().nth(2).as_deref()) {
+            Ok(secs) => bench_stations::run(secs),
+            Err(e) => {
+                eprintln!("usage: davinci-fm --bench-stations [seconds]: {e}");
                 ExitCode::FAILURE
             }
         };
@@ -142,11 +157,23 @@ async fn run(config: Arc<Config>) -> ExitCode {
     // Same encoder cost when songbird has to re-encode (a guild's volume is not 100%).
     songbird::driver::set_opus_complexity(config.opus.complexity);
     let songbird = Songbird::serenity();
-    let now_cache = Arc::new(nowplaying::NowCache::new(http_client.clone()));
-    // One upstream connection, decode and Opus encode for all guilds (README: "Scaling notes").
-    let (hub, hub_events) = hub::Hub::new(
-        Arc::new(upstream::HttpMp3::new(http_client, config.opus)),
+    // A hub per station (stations.txt): each opens one upstream connection, decoder and
+    // Opus encoder for all its guilds and browsers, only while somebody listens to it
+    // (README: "Scaling notes").
+    let (radios, hub_events) = radios::Radios::new(
+        station::all(),
+        config.default_station,
         hub::IDLE_GRACE,
+        |s| {
+            Arc::new(upstream::HttpMp3::new(http_client.clone(), config.opus, s))
+                as Arc<dyn hub::Source>
+        },
+    );
+    let radios = Arc::new(radios);
+    info!(
+        stations = radios.len(),
+        default = %station::all()[radios.default_index()].id,
+        "stations (stations.txt, DEFAULT_STATION)"
     );
     // Sessions and per-guild settings survive restarts in a small JSON file. The website
     // alone has nothing to remember.
@@ -182,20 +209,15 @@ async fn run(config: Arc<Config>) -> ExitCode {
         user_cooldown_secs = config.effect_limits.user.as_secs(),
         "sound effects (/efect, EFFECTS=0 disables)"
     );
-    // The website's radio player taps the same upstream (README: "Web player").
-    let radio = config.web_player.then(|| web::Radio {
-        hub: hub.clone(),
-        max: config.web_listeners_max,
-    });
+    // The website's player taps the same hubs (README: "Web player").
     info!(
         enabled = config.web_player,
         max_listeners = config.web_listeners_max,
-        "web player (/live, WEB_PLAYER=0 disables)"
+        "web player (/live, /live/<station>, WEB_PLAYER=0 disables)"
     );
     let player = Arc::new(Player::new(
         songbird.clone(),
-        hub,
-        now_cache.clone(),
+        radios.clone(),
         store,
         board.clone(),
         db,
@@ -203,14 +225,17 @@ async fn run(config: Arc<Config>) -> ExitCode {
         effects,
         &config,
     ));
-    player.watch_hub(hub_events);
+    for (station, events) in hub_events {
+        player.watch_hub(station, events);
+    }
 
     {
         let config = config.clone();
         let stats = stats.clone();
+        let radios = radios.clone();
         // Live numbers and dedications only exist where the bot runs.
         let live = (!config.web_only).then(|| player.clone() as Arc<dyn web::Live>);
-        tokio::spawn(async move { web::serve(&config, stats, now_cache, live, radio).await });
+        tokio::spawn(async move { web::serve(&config, stats, radios, live).await });
     }
 
     if config.web_only {

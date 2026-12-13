@@ -25,15 +25,15 @@ use crate::config::Config;
 use crate::db::Db;
 use crate::dedication::{self, Board, Dedication, Limited, Sent};
 use crate::effects::{self, Cooldowns, Effects, Refusal, Request};
-use crate::hub::{self, Hub, HubEvent};
+use crate::hub::{self, HubEvent};
 use crate::i18n::{self, Key};
-use crate::nowplaying::NowCache;
+use crate::radios::Radios;
 use crate::state::{Playing, Store};
 use crate::station::{self, MAX_FAILURES};
 use crate::voice::{self, AutoLeave, MuteTimer, Occupant, Resume};
 use crate::web::Stats;
 
-/// Interval of the per-guild housekeeping tick (song lookup, line rotation).
+/// Interval of the per-guild housekeeping tick (song from memory, line rotation).
 const POLL_EVERY: Duration = Duration::from_secs(15);
 /// Playback time after which a guild's track failure counter is reset.
 const HEALTHY_AFTER: Duration = hub::HEALTHY_AFTER;
@@ -46,7 +46,7 @@ pub const JOKE_EVERY: Duration = Duration::from_secs(300);
 /// (covers the pacer's delay and a slow start).
 const EFFECT_GRACE: Duration = Duration::from_secs(2);
 
-/// Shared HTTP client for the stream and `/currentsong`.
+/// Shared HTTP client for the stations' streams.
 /// No total timeout (streams are endless); a read timeout catches stalled streams.
 pub fn http_client() -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
@@ -65,6 +65,8 @@ pub struct Session {
     text_channel: ChannelId,
     can_post: bool,
     message_id: Option<MessageId>,
+    /// Index of the station played (stations.txt order).
+    station: usize,
     pub song: Option<String>,
     track: Option<TrackHandle>,
     failures: u32,
@@ -108,6 +110,16 @@ pub enum PlayOutcome {
     AlreadyPlaying,
 }
 
+/// What `/radio` did: how it joined, and on which station.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Played {
+    pub outcome: PlayOutcome,
+    /// Index of the station playing now.
+    pub station: usize,
+    /// It was playing another station a moment ago (`/radio cumetrie:` while playing).
+    pub switched: bool,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum VolumeOutcome {
     /// Applied to the playing track.
@@ -143,6 +155,8 @@ pub enum EffectOutcome {
 
 /// What `/acum` shows.
 pub struct NowInfo {
+    /// The station's name (from stations.txt).
+    pub station: String,
     pub song: Option<String>,
     pub volume: u16,
 }
@@ -162,8 +176,8 @@ enum End {
 
 pub struct Player {
     songbird: Arc<Songbird>,
-    hub: Arc<Hub>,
-    now_cache: Arc<NowCache>,
+    /// Every station's hub; a guild plays one of them.
+    radios: Arc<Radios>,
     store: Arc<Store>,
     board: Arc<Board>,
     /// Dedication history (disabled when the database could not be opened).
@@ -205,8 +219,7 @@ impl Player {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         songbird: Arc<Songbird>,
-        hub: Arc<Hub>,
-        now_cache: Arc<NowCache>,
+        radios: Arc<Radios>,
         store: Arc<Store>,
         board: Arc<Board>,
         db: Arc<Db>,
@@ -216,8 +229,7 @@ impl Player {
     ) -> Self {
         Self {
             songbird,
-            hub,
-            now_cache,
+            radios,
             store,
             board,
             db,
@@ -260,28 +272,32 @@ impl Player {
         &self.db
     }
 
-    /// Reacts to hub notifications for as long as the hub lives.
-    pub fn watch_hub(self: &Arc<Self>, mut events: UnboundedReceiver<HubEvent>) {
+    /// Reacts to station `station`'s hub notifications for as long as the hub lives.
+    pub fn watch_hub(self: &Arc<Self>, station: usize, mut events: UnboundedReceiver<HubEvent>) {
         let player = Arc::clone(self);
         tokio::spawn(async move {
             while let Some(event) = events.recv().await {
                 match event {
-                    HubEvent::GaveUp => player.on_hub_gave_up().await,
+                    HubEvent::GaveUp => player.on_hub_gave_up(station).await,
                 }
             }
         });
     }
 
-    /// The upstream is down for good: tell every playing guild and leave.
-    async fn on_hub_gave_up(&self) {
+    /// The station's upstream is down for good: tell every guild playing it and leave.
+    async fn on_hub_gave_up(&self, station: usize) {
         let slots: Vec<(GuildId, Arc<Mutex<Slot>>)> = lock_std(&self.slots)
             .iter()
             .map(|(g, s)| (*g, Arc::clone(s)))
             .collect();
         for (guild_id, slot) in slots {
             let mut slot = slot.lock().await;
+            if slot.session.as_ref().is_none_or(|s| s.station != station) {
+                continue;
+            }
             if let Some(mut session) = self.take(guild_id, &mut slot) {
-                warn!(%guild_id, "stream unavailable, leaving");
+                let id = &self.radios.get(station).station.id;
+                warn!(%guild_id, station = %id, "stream unavailable, leaving");
                 let http = session.ctx.http.clone();
                 self.show_unavailable(&http, guild_id, &mut session).await;
                 self.teardown(&http, guild_id, session, End::OverKeepMessage)
@@ -361,6 +377,11 @@ impl Player {
         s
     }
 
+    /// Every station and its hub.
+    pub fn radios(&self) -> &Radios {
+        &self.radios
+    }
+
     fn remember(&self, guild_id: GuildId, session: &Session) {
         lock_std(&self.channels).insert(guild_id, session.voice_channel);
         self.store.set_playing(
@@ -370,6 +391,10 @@ impl Player {
                 text_channel: session.text_channel.get(),
             },
         );
+        let id = &self.radios.get(session.station).station.id;
+        if self.store.station(guild_id.get()).as_ref() != Some(id) {
+            self.store.set_station(guild_id.get(), id);
+        }
     }
 
     /// For /acum: `None` when nothing is playing here.
@@ -377,12 +402,16 @@ impl Player {
         let slot = self.slot(guild_id);
         let slot = slot.lock().await;
         slot.session.as_ref().map(|s| NowInfo {
-            song: s.song.clone(),
+            station: self.radios.get(s.station).station.name.clone(),
+            song: self.radios.get(s.station).hub.title(),
             volume: self.store.volume(guild_id.get()),
         })
     }
 
     /// Start playing, or move to the caller's channel if already playing in this guild.
+    /// `station`: the one asked for (`/radio cumetrie:`); `None` keeps the one playing,
+    /// else the guild's last choice, else the default. Asking for another station while
+    /// playing switches to it without leaving the voice channel.
     pub async fn play(
         self: &Arc<Self>,
         ctx: &Context,
@@ -390,13 +419,24 @@ impl Player {
         voice_channel: ChannelId,
         text_channel: ChannelId,
         can_post: bool,
-    ) -> Result<PlayOutcome, PlayError> {
+        station: Option<usize>,
+    ) -> Result<Played, PlayError> {
         let slot_arc = self.slot(guild_id);
         let mut slot = slot_arc.lock().await;
 
         if slot.session.is_none() && self.max_active > 0 && self.playing() >= self.max_active {
             return Err(PlayError::AtCapacity);
         }
+        let saved = self
+            .store
+            .station(guild_id.get())
+            .and_then(|id| self.radios.find(&id));
+        let station = choose_station(
+            station,
+            slot.session.as_ref().map(|s| s.station),
+            saved,
+            self.radios.default_index(),
+        );
 
         let in_same_channel = slot
             .session
@@ -426,14 +466,28 @@ impl Player {
         }
 
         if let Some(session) = slot.session.as_mut() {
-            // Already streaming: keep the stream, just follow the caller.
+            // Already streaming: keep the stream (or switch station), follow the caller.
             session.voice_channel = voice_channel;
+            let switched = session.station != station;
+            if switched {
+                let from = &self.radios.get(session.station).station.id;
+                let to = &self.radios.get(station).station.id;
+                info!(%guild_id, %from, %to, "switching station");
+                session.station = station;
+                session.song = self.radios.get(station).hub.title();
+                session.failures = 0;
+                // The old station's hub closes its connection after its grace period
+                // unless somebody else listens to it.
+                self.start_stream(ctx, guild_id, session).await;
+            }
             if session.text_channel != text_channel && can_post {
                 if let Some(old) = session.message_id.take() {
                     delete_message(&ctx.http, guild_id, session.text_channel, old).await;
                 }
                 session.text_channel = text_channel;
                 session.can_post = true;
+                self.show_message(&ctx.http, guild_id, session).await;
+            } else if switched {
                 self.show_message(&ctx.http, guild_id, session).await;
             }
             self.remember(guild_id, session);
@@ -443,8 +497,12 @@ impl Player {
             } else {
                 PlayOutcome::Moved
             };
-            info!(%guild_id, %voice_channel, ?outcome, "radio requested while playing");
-            return Ok(outcome);
+            info!(%guild_id, %voice_channel, ?outcome, switched, "radio requested while playing");
+            return Ok(Played {
+                outcome,
+                station,
+                switched,
+            });
         }
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -466,6 +524,7 @@ impl Player {
             text_channel,
             can_post,
             message_id: None,
+            station,
             song: None,
             track: None,
             failures: 0,
@@ -478,7 +537,7 @@ impl Player {
             mute_timer: None,
             effect: None,
         };
-        info!(%guild_id, %voice_channel, "starting radio");
+        info!(%guild_id, %voice_channel, station = %self.radios.get(station).station.id, "starting radio");
         self.start_stream(ctx, guild_id, &mut session).await;
         self.show_message(&ctx.http, guild_id, &mut session).await;
         session.poller = Some(tokio::spawn(poll_loop(
@@ -492,7 +551,11 @@ impl Player {
         self.evaluate_mute(guild_id, &mut session, muted);
         self.remember(guild_id, &session);
         self.install(guild_id, &mut slot, session);
-        Ok(PlayOutcome::Started)
+        Ok(Played {
+            outcome: PlayOutcome::Started,
+            station,
+            switched: false,
+        })
     }
 
     /// Stop and leave. Returns false if nothing was playing.
@@ -609,7 +672,8 @@ impl Player {
             warn!(%guild_id, "no voice call to play on");
             return;
         };
-        let input = match hub::input(self.hub.subscribe()) {
+        let hub = &self.radios.get(session.station).hub;
+        let input = match hub::input(hub.subscribe()) {
             Ok(input) => input,
             Err(e) => {
                 warn!(%guild_id, error = %e, "cannot build the hub input");
@@ -676,7 +740,7 @@ impl Player {
             }
             return;
         }
-        let delay = station::backoff(session.failures);
+        let delay = station::backoff(session.failures, i18n::random());
         let expected = session.attempt;
         warn!(%guild_id, failures = session.failures, retry_in = ?delay, "track ended, restarting it");
         drop(slot);
@@ -1159,10 +1223,11 @@ impl Player {
         };
         match decision {
             Resume::Rejoin => {
+                // The guild's saved station (None: its last choice, else the default).
                 info!(%guild_id, %voice_channel, "resuming after restart");
                 // Posting is simply attempted; without permission it plays without the message.
                 if let Err(e) = self
-                    .play(ctx, guild_id, voice_channel, text_channel, true)
+                    .play(ctx, guild_id, voice_channel, text_channel, true, None)
                     .await
                 {
                     warn!(%guild_id, error = ?e, "could not resume");
@@ -1193,7 +1258,8 @@ impl Player {
 
     /// Post the Live message, or edit it if it already exists.
     async fn show_message(&self, http: &Http, guild_id: GuildId, session: &mut Session) {
-        let embed = live_embed(session.song.as_deref(), &live_line(session));
+        let station = &self.radios.get(session.station).station.name;
+        let embed = live_embed(station, session.song.as_deref(), &live_line(session));
         self.upsert_message(http, guild_id, session, embed).await;
     }
 
@@ -1300,25 +1366,30 @@ fn live_line(session: &Session) -> String {
     }
 }
 
-/// The Live message: the song when the station publishes one, and the dedication line.
-pub fn live_embed(song: Option<&str>, line: &str) -> CreateEmbed {
-    let description = match song {
-        Some(s) => format!("{}\n{line}", i18n::nth(Key::NowSong, 0, &[("s", s)])),
-        None => line.to_owned(),
-    };
+/// "Acum la cumetria <station>: <song>", or just the station while it sends no title.
+fn station_line(station: &str, song: Option<&str>) -> String {
+    match song {
+        Some(s) => i18n::nth(Key::NowStation, 0, &[("r", station), ("s", s)]),
+        None => i18n::nth(Key::StationOnly, 0, &[("r", station)]),
+    }
+}
+
+/// The Live message: the station, the song when the station publishes one, and the
+/// dedication line.
+pub fn live_embed(station: &str, song: Option<&str>, line: &str) -> CreateEmbed {
     CreateEmbed::new()
         .title(i18n::plain(Key::LiveTitle))
-        .description(description)
+        .description(format!("{}\n{line}", station_line(station, song)))
         .colour(Colour::new(0xF39C12))
         .footer(CreateEmbedFooter::new(i18n::plain(Key::Footer)))
 }
 
 /// The `/acum` answer.
 pub fn now_embed(info: &NowInfo) -> CreateEmbed {
-    let description = match info.song.as_deref() {
-        Some(s) => i18n::nth(Key::NowSong, 0, &[("s", s)]),
-        None => i18n::say(Key::NowLine, &[]),
-    };
+    let mut description = station_line(&info.station, info.song.as_deref());
+    if info.song.is_none() {
+        description = format!("{description}\n{}", i18n::say(Key::NowLine, &[]));
+    }
     CreateEmbed::new()
         .title(i18n::plain(Key::LiveTitle))
         .description(description)
@@ -1329,6 +1400,17 @@ pub fn now_embed(info: &NowInfo) -> CreateEmbed {
         )
         .colour(Colour::new(0xF39C12))
         .footer(CreateEmbedFooter::new(i18n::plain(Key::Footer)))
+}
+
+/// The station `/radio` plays: the one asked for, else the one already playing, else the
+/// guild's last choice, else the default.
+fn choose_station(
+    asked: Option<usize>,
+    playing: Option<usize>,
+    saved: Option<usize>,
+    default: usize,
+) -> usize {
+    asked.or(playing).or(saved).unwrap_or(default)
 }
 
 /// 403/404 on a message means it was deleted or we lost access: stop touching it.
@@ -1409,12 +1491,14 @@ async fn poll_loop(player: Arc<Player>, ctx: Context, guild_id: GuildId, session
     let slot_arc = player.slot(guild_id);
     loop {
         interval.tick().await;
-        let song = player.now_cache.get().await;
         let mut slot = slot_arc.lock().await;
         let Some(session) = slot.session.as_mut().filter(|s| s.id == session_id) else {
             return;
         };
         let mut changed = false;
+        // From the hub's memory (the stream's own metadata): no request. A jingle or ad
+        // (no usable title) keeps the last song on screen.
+        let song = player.radios.get(session.station).hub.title();
         if let Some(song) = song.filter(|s| session.song.as_deref() != Some(s.as_str())) {
             debug!(%guild_id, %song, "song changed");
             session.song = Some(song);
@@ -1546,20 +1630,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn live_embed_shows_the_line_and_the_song_when_known() {
+    fn live_embed_shows_the_station_the_song_and_the_line() {
         let line = "Dedicație pentru toți cei de pe canal, să vă țină norocul.";
-        let e = serde_json::to_value(live_embed(None, line)).unwrap();
+        let e = serde_json::to_value(live_embed("Radio X", None, line)).unwrap();
         assert_eq!(e["title"], "DaVinci FM · Live");
-        assert_eq!(e["description"], line);
+        assert_eq!(
+            e["description"],
+            format!("Acum la cumetria Radio X.\n{line}")
+        );
         assert_eq!(e["footer"]["text"], "/acum · /stop · /volum");
 
-        let e = serde_json::to_value(live_embed(Some("X - Y"), "l")).unwrap();
-        assert_eq!(e["description"], "Acum: X - Y\nl");
+        let e = serde_json::to_value(live_embed("Radio X", Some("A - B"), "l")).unwrap();
+        assert_eq!(e["description"], "Acum la cumetria Radio X: A - B\nl");
     }
 
     #[test]
-    fn now_embed_shows_the_volume() {
+    fn now_embed_shows_the_station_and_the_volume() {
         let info = NowInfo {
+            station: "Radio X".into(),
             song: None,
             volume: 135,
         };
@@ -1567,14 +1655,29 @@ mod tests {
         assert_eq!(e["fields"][0]["name"], "Volum");
         assert_eq!(e["fields"][0]["value"], "135%");
         let shown = e["description"].as_str().unwrap();
-        assert!(Key::NowLine.pool().contains(&shown));
+        let (first, rest) = shown.split_once('\n').unwrap();
+        assert_eq!(first, "Acum la cumetria Radio X.");
+        assert!(Key::NowLine.pool().contains(&rest));
 
         let info = NowInfo {
-            song: Some("A - B".into()),
+            station: "Radio Nebunya".into(),
+            song: Some("Nicolae Guta - Anii mei".into()),
             volume: 100,
         };
         let e = serde_json::to_value(now_embed(&info)).unwrap();
-        assert_eq!(e["description"], "Acum: A - B");
+        assert_eq!(
+            e["description"],
+            "Acum la cumetria Radio Nebunya: Nicolae Guta - Anii mei"
+        );
         assert_eq!(e["footer"]["text"], "/acum · /stop · /volum");
+    }
+
+    #[test]
+    fn station_choice_order() {
+        // Asked for wins; else keep the one playing; else the guild's last; else default.
+        assert_eq!(choose_station(Some(3), Some(1), Some(2), 0), 3);
+        assert_eq!(choose_station(None, Some(1), Some(2), 0), 1);
+        assert_eq!(choose_station(None, None, Some(2), 0), 2);
+        assert_eq!(choose_station(None, None, None, 4), 4);
     }
 }

@@ -10,14 +10,25 @@ function all(sel){return Array.prototype.slice.call(d.querySelectorAll(sel))}
 function el(t,c,x){var e=d.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e}
 
 /* ---------- player ----------
-   One <audio> for /live, two sets of controls (the station and the mini-player) kept in sync
-   through data-player on <html>: idle | loading | playing | error. Pausing a live stream drops
-   the connection, so play again lands on "now", not where it stopped. */
+   One <audio>, two sets of controls (the station and the mini-player) kept in sync through
+   data-player on <html>: idle | loading | playing | error. Pausing a live stream drops the
+   connection, so play again lands on "now", not where it stopped. The stream is the chosen
+   station's, /live/<id>; the choice ("Ce cumetrie vrei?") is remembered in this browser, and
+   picking another one while playing switches the stream at once. */
 var audio=$("audio"),STREAM=audio&&audio.getAttribute("src");
 var plays=all(".js-play"),vols=all(".js-vol"),mutes=all(".js-mute");
 var statusEl=d.querySelector(".js-status"),barStatus=d.querySelector(".js-bar-status");
 var state="idle",giveUp=0,played=false,heroOut=false;
 var MSG={loading:"Intrăm în local…",error:"Lăutarii își acordă viorile. Mai încearcă."};
+var picker=$("cumetrii"),cums=all(".js-cum"),songs={},nowT=0;
+function nameOf(id){var n="";cums.forEach(function(b){if(b.getAttribute("data-id")===id)n=b.textContent});return n}
+var station=picker?picker.getAttribute("data-default"):"";
+try{var keep=localStorage.getItem("dfm-station");if(keep&&nameOf(keep))station=keep}catch(e){}
+/* the song when the station sends one, else the station's own name */
+function showSong(){var t=songs[station]||nameOf(station)||"Manele non-stop · LIVE";all(".js-song").forEach(function(e){e.textContent=t})}
+function showStation(){
+cums.forEach(function(b){b.setAttribute("aria-pressed",b.getAttribute("data-id")===station?"true":"false")});
+var n=nameOf(station);if(n)all(".js-station").forEach(function(e){e.textContent=n});showSong()}
 function set(s){
 state=s;root.setAttribute("data-player",s);clearTimeout(giveUp);
 var on=s==="playing"||s==="loading";
@@ -27,8 +38,10 @@ if(s==="loading")giveUp=setTimeout(fail,12000)}
 function drop(){audio.pause();if(audio.getAttribute("src")){audio.removeAttribute("src");audio.load()}}
 function fail(){drop();set("error")}
 function start(){
-played=true;syncBar();set("loading");audio.src=STREAM;
-var p=audio.play();if(p&&p.catch)p.catch(function(e){if(e&&e.name==="AbortError")return;if(state==="loading")fail()})}
+played=true;syncBar();set("loading");audio.src=station?STREAM+"/"+encodeURIComponent(station):STREAM;
+var p=audio.play();if(p&&p.catch)p.catch(function(e){if(e&&e.name==="AbortError")return;if(state==="loading")fail()});
+/* the station's song is known a few seconds after its stream opens: ask once, then the usual poll */
+clearTimeout(nowT);nowT=setTimeout(function(){get("/api/now",song)},6000)}
 function stop(){drop();set("idle")}
 if(audio&&STREAM){
 /* preload="none" plus no src until play: nothing is downloaded before the click */
@@ -37,8 +50,12 @@ audio.addEventListener("playing",function(){if(audio.getAttribute("src"))set("pl
 audio.addEventListener("waiting",function(){if(state==="playing")set("loading")});
 audio.addEventListener("error",function(){if(audio.getAttribute("src")&&(state==="loading"||state==="playing"))fail()});
 plays.forEach(function(b){b.addEventListener("click",function(){state==="playing"||state==="loading"?stop():start()})});
+cums.forEach(function(b){b.addEventListener("click",function(){
+var id=b.getAttribute("data-id");if(id===station)return;station=id;
+try{localStorage.setItem("dfm-station",id)}catch(e){}
+showStation();if(state==="playing"||state==="loading")start()})});
 }else root.classList.add("no-radio");
-set("idle");
+set("idle");showStation();
 
 /* volume, remembered between visits */
 var saved=NaN,muted=false;
@@ -66,7 +83,7 @@ addEventListener("scroll",function(){top.classList.toggle("scrolled",scrollY>8)}
 /* Romanian counting, the same rule as ro_count in src/i18n.rs: 1 server, 2 servere, 20 de servere */
 function nr(n,one,many){var r=n%100;return n===1?"1 "+one:(n===0||(r>=1&&r<20))?n+" "+many:n+" de "+many}
 function get(u,f){fetch(u,{cache:"no-store"}).then(function(r){return r.ok?r.json():null}).then(function(j){if(j)f(j)}).catch(function(){})}
-function song(j){var t=j.song||"Manele non-stop · LIVE";all(".js-song").forEach(function(e){e.textContent=t})}
+function song(j){songs=j.stations&&typeof j.stations==="object"?j.stations:{};showSong()}
 function crowd(j){
 var t="",web=typeof j.web_listeners==="number"?j.web_listeners:0;
 if(typeof j.playing==="number"&&typeof j.listeners==="number")

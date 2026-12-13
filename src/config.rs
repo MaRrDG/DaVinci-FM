@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use crate::dedication::Switches;
 use crate::effects::Limits;
+use crate::station;
 
 use crate::upstream::{OpusSettings, MAX_OPUS_BITRATE, MIN_OPUS_BITRATE};
 
@@ -70,6 +71,9 @@ pub struct Config {
     pub web_player: bool,
     /// `WEB_LISTENERS_MAX`: browsers on `/live` at once.
     pub web_listeners_max: usize,
+    /// `DEFAULT_STATION`: index (stations.txt order) of the station `/radio`, `/live` and
+    /// the website use when nothing else was chosen.
+    pub default_station: usize,
 }
 
 // Never print the token.
@@ -97,6 +101,7 @@ impl fmt::Debug for Config {
             .field("effect_limits", &self.effect_limits)
             .field("web_player", &self.web_player)
             .field("web_listeners_max", &self.web_listeners_max)
+            .field("default_station", &self.default_station)
             .finish()
     }
 }
@@ -229,6 +234,17 @@ impl Config {
                 })?,
             None => DEFAULT_WEB_LISTENERS_MAX,
         };
+        // `DEFAULT_STATION`: an id from stations.txt; the first station when unset.
+        let default_station = match non_empty("DEFAULT_STATION") {
+            Some(v) => station::find(&v).ok_or_else(|| {
+                let ids: Vec<&str> = station::all().iter().map(|s| s.id.as_str()).collect();
+                format!(
+                    "DEFAULT_STATION must be one of {}, got {v:?}",
+                    ids.join(", ")
+                )
+            })?,
+            None => 0,
+        };
         let state_file =
             PathBuf::from(non_empty("STATE_FILE").unwrap_or_else(|| DEFAULT_STATE_FILE.to_owned()));
         let site_url = non_empty("SITE_URL")
@@ -262,6 +278,7 @@ impl Config {
             effect_limits,
             web_player: switch("WEB_PLAYER"),
             web_listeners_max,
+            default_station,
         })
     }
 
@@ -495,6 +512,16 @@ mod tests {
         for bad in ["0", "-1", "x", "10001"] {
             assert!(cfg(&[("DISCORD_TOKEN", "t"), ("WEB_LISTENERS_MAX", bad)]).is_err());
         }
+    }
+
+    #[test]
+    fn default_station() {
+        let c = cfg(&[("DISCORD_TOKEN", "t")]).unwrap();
+        assert_eq!(station::all()[c.default_station].id, "tequila");
+        let c = cfg(&[("DISCORD_TOKEN", "t"), ("DEFAULT_STATION", " nebunya ")]).unwrap();
+        assert_eq!(station::all()[c.default_station].id, "nebunya");
+        let e = cfg(&[("DISCORD_TOKEN", "t"), ("DEFAULT_STATION", "Nebunya")]).unwrap_err();
+        assert!(e.contains("tequila, nebunya"), "{e}");
     }
 
     #[test]
