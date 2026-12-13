@@ -49,7 +49,9 @@ input[type=range]:hover::-webkit-slider-runnable-track,input[type=range]:focus-v
 input[type=range]:hover::-webkit-slider-thumb,input[type=range]:focus-visible::-webkit-slider-thumb{opacity:1}
 
 /* station picker: "Ce cumetrie vrei?", one chip per station, the chosen one gold */
-.cumetrii{margin-top:1.5rem}
+/* min-width:0: the chips scroll inside the column on phones instead of widening the page */
+.cumetrii{margin-top:1.5rem;min-width:0}
+.station .meta{min-width:0}
 .cum-h{margin:0 0 .6rem;font-size:.95rem;font-weight:700;letter-spacing:0;color:var(--muted)}
 .cum{list-style:none;margin:0;padding:0;display:flex;flex-wrap:wrap;gap:.45rem}
 .cum-b{border:1px solid rgba(255,236,200,.16);background:rgba(255,236,200,.05);color:var(--text);border-radius:999px;
@@ -259,7 +261,7 @@ section.block{padding:clamp(3.5rem,8vw,6.5rem) 0 0}
 @media (max-width:899px){.bar-vol{display:none}}
 @media (max-width:599px){.bar-pill{display:none}.bar-in{gap:.7rem;padding:0 12px}}
 @media (max-width:900px){
-  .station .wrap{grid-template-columns:1fr;align-items:start}
+  .station .wrap{grid-template-columns:minmax(0,1fr);align-items:start}
   .art{aspect-ratio:16/10}
   .mese{grid-template-columns:minmax(0,1fr)}
   .rug-field::before{inset:14px 4%}
@@ -272,7 +274,7 @@ section.block{padding:clamp(3.5rem,8vw,6.5rem) 0 0}
   .controls .vol{margin-left:0;width:100%}
   .controls .vol input[type=range]{flex:1;width:auto}
   .controls .pill-lg{flex:1}
-  .cum{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;margin:0 calc(-1 * var(--pad));padding:0 var(--pad) .2rem;scroll-padding:0 var(--pad)}
+  .cum{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;padding-bottom:.2rem}
   .cum::-webkit-scrollbar{display:none}
   .queue li{padding:.75rem .6rem;grid-template-columns:40px 1fr;gap:.1rem .8rem}
   .queue .tile{grid-row:1/4;width:40px;height:40px;font-size:1rem}
