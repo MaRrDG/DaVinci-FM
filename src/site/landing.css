@@ -249,6 +249,9 @@ section.block{padding:clamp(3.5rem,8vw,6.5rem) 0 0}
   background:radial-gradient(circle,#fffbe8 0 30%,rgba(255,236,170,.55) 45%,transparent 70%);
   box-shadow:0 0 18px 6px rgba(255,230,160,.35)}
 @keyframes car-bump{from{transform:translateY(0)}to{transform:translateY(-2px)}}
+/* burnout: tyre smoke from the rear wheel (site.js makes and removes the puffs) */
+.puff{position:absolute;pointer-events:none;border-radius:50%;filter:blur(6px);will-change:transform,opacity;
+  background:radial-gradient(circle,rgba(238,236,232,.9) 0,rgba(205,203,199,.55) 38%,rgba(170,168,165,0) 70%)}
 /* a click on the car: the real one-leu note (BNR, 2005 issue) flies, plus the line */
 .leu{position:fixed;z-index:50;pointer-events:none;width:72px;height:auto;border-radius:3px;box-shadow:0 2px 6px rgba(0,0,0,.5)}
 .nasu{position:fixed;z-index:51;pointer-events:none;transform:translate(-50%,-50%);white-space:nowrap;

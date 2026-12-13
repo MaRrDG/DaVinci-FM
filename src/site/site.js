@@ -151,41 +151,96 @@ if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeT
    An E60, an E39 or a Golf 4 drives past (the first one 2-6 s after load, then every 9-25 s,
    rarely a skip), never the same car twice in a row. The photos face left: right-to-left shows
    them as they are, left-to-right mirrors them (.ltr). Click a car: lei fly and the godson tips
-   the godfather ("dfm:tip"). About one pass in 40 the car is gold. ?car=now forces a pass at
-   once, for checking. window.dfmCar("e60"|"e39"|"golf") sends that car now (the easter eggs use
+   the godfather ("dfm:tip"). About one pass in 40 the car is gold. About one pass in 6, never two
+   in a row, is a burnout: the car rolls in, stops, spins its rear wheel in a cloud of tyre smoke
+   with the back squatting, then launches. ?car=now forces a pass at once, ?car=burnout a burnout
+   pass, for checking. window.dfmCar("e60"|"e39"|"golf") sends that car now (the easter eggs use
    it); false when the layer is off (small screen, reduced motion). */
 (function(){
 var car=document.querySelector(".car"),road=document.querySelector(".car-road");if(!car||!car.animate)return;
 if(matchMedia("(prefers-reduced-motion: reduce)").matches)return;
 var img=car.querySelector("img"),eye=car.querySelector(".car-eye");
-/* size: share of the E60's width; eye: headlight position in the photo, in % */
-var CARS=[{name:"e60",src:"/e60.png",size:1,eye:[11.6,42.5]},{name:"e39",src:"/e39.png",size:.97,eye:[11,47]},{name:"golf",src:"/golf4.png?v=2",size:.72,eye:[4.5,52]}];
-var busy=false,last=-1,run=null,gold=false,lastTip=0,leuReady=false;
+/* size: share of the E60's width; eye: headlight position in the photo, in %; wheel: where the
+   rear tyre touches the road, in % (the photos face left, so it is on the right) */
+var CARS=[{name:"e60",src:"/e60.png",size:1,eye:[11.6,42.5],wheel:[72.8,72]},
+{name:"e39",src:"/e39.png",size:.97,eye:[11,47],wheel:[74,71]},
+{name:"golf",src:"/golf4.png?v=2",size:.72,eye:[4.5,52],wheel:[81,96]}];
+var busy=false,last=-1,run=null,gold=false,lastTip=0,leuReady=false,smoke=null;
+/* the chance of a burnout grows with the passes since the last one: never the next one or the
+   one after, then 10%, 15%, 25%, 40%, 60%, then sure (one in about 6 on average) */
+var since=0,HAZARD=[0,0,0,.1,.15,.25,.4,.6,1];
+function burnNext(){since++;if(Math.random()<HAZARD[Math.min(since,HAZARD.length-1)]){since=0;return true}return false}
 function pick(name){var i;
 if(name){for(i=0;i<CARS.length;i++)if(CARS[i].name===name){last=i;return CARS[i]}}
 do{i=Math.floor(Math.random()*CARS.length)}while(i===last&&CARS.length>1);last=i;return CARS[i]}
-function pass(name){
+/* tyre smoke: soft grey puffs (CSS radial gradients, blurred) born at the rear wheel, behind the
+   car (under it in the page, so the car stays clickable and in front), drifting
+   back and up, growing and fading; at most 40 alive, each removed when its animation ends */
+var MAX_PUFFS=40,alive=0;
+function puff(c,ltr,strong){
+if(alive>=MAX_PUFFS)return;
+var r=car.getBoundingClientRect();if(!r.width)return;
+var x=r.left+r.width*(ltr?100-c.wheel[0]:c.wheel[0])/100,y=r.top+r.height*c.wheel[1]/100;
+var s=r.width*(.1+Math.random()*.08),back=ltr?-1:1;
+var p=document.createElement("div");p.className="puff";
+p.style.left=x+"px";p.style.top=y+"px";p.style.width=p.style.height=s+"px";
+road.insertBefore(p,car);alive++;
+var dx=back*s*(1.8+Math.random()*3),dy=-s*(.4+Math.random()*1.2),g=2+Math.random()*1.8,x0=back*s*.25;
+var a=p.animate([{transform:"translate(calc(-50% + "+x0+"px),-60%) scale(.35)",opacity:strong?.75:.45},
+{transform:"translate(calc(-50% + "+dx*.35+"px),calc(-60% + "+dy*.3+"px)) scale("+g*.5+")",opacity:strong?.6:.35,offset:.25},
+{transform:"translate(calc(-50% + "+dx+"px),calc(-60% + "+dy+"px)) scale("+g+")",opacity:0}],
+{duration:1300+Math.random()*900,easing:"cubic-bezier(.2,.6,.4,1)"});
+a.onfinish=a.oncancel=function(){p.remove();alive--}}
+/* puffs from `from` to `to` (ms after the pass starts), thick while the car stands */
+function burn(c,ltr,ms){
+var t0=performance.now(),next=0,on=true,shake;
+var from=ms*.22,stand=ms*.3,launch=ms*.64,to=ms*.82;
+/* the back squats and the body shakes while the wheel spins */
+img.style.transformOrigin="22% 92%";
+shake=img.animate([{transform:"translate(0,0) rotate(0)"},{transform:"translate(-1px,1px) rotate(.7deg)"},
+{transform:"translate(1px,0) rotate(.35deg)"},{transform:"translate(0,1px) rotate(.8deg)"},{transform:"translate(0,0) rotate(.4deg)"}],
+{duration:140,delay:stand,iterations:Math.max(1,Math.round((launch-stand)/140))});
+function frame(now){
+if(!on)return;var t=now-t0;
+if(t>to){stop();return}
+if(t>=from&&t>=next){var standing=t>=stand&&t<launch;puff(c,ltr,standing);next=t+(standing?45:110)}
+requestAnimationFrame(frame)}
+function stop(){if(!on)return;on=false;shake.cancel();img.style.transformOrigin="";if(smoke===stop)smoke=null}
+requestAnimationFrame(frame);return stop}
+function pass(name,forceBurn){
 if(busy||document.hidden||getComputedStyle(road).display==="none")return;busy=true;
 if(!leuReady){leuReady=true;(new Image()).src="/leu.jpg"}
 var c=pick(name);eye.style.left=c.eye[0]+"%";eye.style.top=c.eye[1]+"%";
 car.style.setProperty("--size",c.size);
 gold=Math.random()<1/40;car.classList.toggle("gold",gold);
+var burnout=forceBurn?(since=0,true):burnNext();
 function go(){
 var ltr=Math.random()<.5,w=car.offsetWidth||400,vw=innerWidth,ms=4000+Math.random()*3000;
 car.classList.toggle("ltr",ltr);
-var from=ltr?-w:vw,to=ltr?vw:-w;
+var from=ltr?-w:vw,to=ltr?vw:-w,frames;
 car.style.visibility="visible";
-var a=run=car.animate([{transform:"translateX("+from+"px)"},{transform:"translateX("+to+"px)"}],{duration:ms,easing:"linear"});
-a.onfinish=a.oncancel=function(){if(run!==a)return;car.style.visibility="hidden";busy=false;run=null}}
+if(burnout){
+/* stop with room behind the car for the smoke, then launch */
+var at=ltr?vw*(.72-Math.random()*.14)-w:vw*(.28+Math.random()*.14);at=Math.max(0,Math.min(vw-w,at));
+var fwd=ltr?1:-1;ms=5600+Math.random()*1200;
+frames=[{transform:"translateX("+from+"px)",easing:"cubic-bezier(.25,.7,.45,1)"},
+{transform:"translateX("+at+"px)",offset:.3},
+{transform:"translateX("+(at+fwd*8)+"px)",offset:.64,easing:"cubic-bezier(.6,0,.9,.55)"},
+{transform:"translateX("+to+"px)"}];
+}else frames=[{transform:"translateX("+from+"px)"},{transform:"translateX("+to+"px)"}];
+var a=run=car.animate(frames,{duration:ms,easing:"linear"});
+if(burnout)smoke=burn(c,ltr,ms);
+a.onfinish=a.oncancel=function(){if(run!==a)return;if(smoke)smoke();car.style.visibility="hidden";busy=false;run=null}}
 if(img.getAttribute("src")===c.src&&img.complete&&img.naturalWidth)go();
 else{img.onload=function(){img.onload=null;go()};img.onerror=function(){busy=false};img.src=c.src}}
 function later(){setTimeout(function(){if(Math.random()<.9)pass();later()},9000+Math.random()*16000)}
-if(/[?&]car=now\b/.test(location.search))setTimeout(pass,300);
+if(/[?&]car=burnout\b/.test(location.search))setTimeout(function(){pass(null,true)},300);
+else if(/[?&]car=now\b/.test(location.search))setTimeout(pass,300);
 else setTimeout(pass,2000+Math.random()*4000);
 later();
 window.dfmCar=function(name){
 if(getComputedStyle(road).display==="none")return false;
-if(run){var r=run;run=null;r.cancel();car.style.visibility="hidden"}busy=false;pass(name);return true};
+if(run){var r=run;run=null;r.cancel();if(smoke)smoke();car.style.visibility="hidden"}busy=false;pass(name);return true};
 
 /* a click on the car: a fistful of lei and the line every wedding knows */
 function tip(x,y){

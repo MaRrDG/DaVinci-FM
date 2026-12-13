@@ -1224,6 +1224,11 @@ mod tests {
         assert_eq!(SITE_JS.matches("setInterval(").count(), 2);
         // The player keeps the cars' hooks the easter eggs use.
         assert!(SITE_JS.contains("window.dfmCar") && SITE_JS.contains("\"dfm:tip\""));
+        // Burnout passes: capped smoke, never two in a row, a switch to force one; the
+        // puffs never take the click meant for the car.
+        assert!(SITE_JS.contains("MAX_PUFFS=40") && SITE_JS.contains("HAZARD=[0,0,0,"));
+        assert!(SITE_JS.contains("car=burnout") && SITE_JS.contains("wheel:["));
+        assert!(LANDING_CSS.contains(".puff{position:absolute;pointer-events:none"));
         // The station picker: chosen station remembered, stream per station, one poll.
         assert!(SITE_JS.contains("\"dfm-station\"") && SITE_JS.contains("STREAM+\"/\""));
     }
