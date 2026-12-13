@@ -3,21 +3,26 @@
 //! `i18n`.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use serenity::all::{
     AutocompleteChoice, ChannelId, ChannelType, Colour, CommandDataOptionValue, CommandInteraction,
-    CommandOptionType, Context, CreateAutocompleteResponse, CreateCommand, CreateCommandOption,
-    CreateEmbed, CreateEmbedFooter, CreateInteractionResponse, CreateInteractionResponseMessage,
-    EditInteractionResponse, GuildChannel, GuildId, InteractionContext, Permissions, UserId,
+    CommandOptionType, Context, CreateAllowedMentions, CreateAutocompleteResponse, CreateCommand,
+    CreateCommandOption, CreateEmbed, CreateEmbedFooter, CreateInteractionResponse,
+    CreateInteractionResponseMessage, EditInteractionResponse, GuildChannel, GuildId,
+    InteractionContext, Permissions, UserId,
 };
 use tracing::{debug, info, warn};
 
 use crate::config::{Config, INVITE_URL};
 use crate::db::Row;
 use crate::dedication::{self, Dedication, Limited, Message, SiteEntry};
+use crate::effects::{self, Effects, Refusal};
 use crate::i18n::{self, Key};
 use crate::moderation;
-use crate::player::{now_embed, DedicateOutcome, PlayError, PlayOutcome, Player, VolumeOutcome};
+use crate::player::{
+    now_embed, DedicateOutcome, EffectOutcome, PlayError, PlayOutcome, Player, VolumeOutcome,
+};
 use crate::voice;
 
 /// Command and option names, as registered and as dispatched.
@@ -38,6 +43,8 @@ pub mod names {
     /// Owners only, registered on `OWNER_GUILD_ID` alone.
     pub const REMOVE: &str = "sterge-dedicatie";
     pub const WHICH: &str = "care";
+    pub const EFFECT: &str = "efect";
+    pub const SOUND: &str = "sunet";
 }
 
 /// Stored dedications offered to `/sterge-dedicatie care:` (Discord takes 25 at most).
@@ -55,9 +62,32 @@ fn option(kind: CommandOptionType, name: &str, description: Key) -> CreateComman
     CreateCommandOption::new(kind, name, i18n::plain(description))
 }
 
+/// The on/off option of a server switch (`/dedicatie stare:`, `/efect stare:`).
+fn state_option(description: Key) -> CreateCommandOption {
+    option(CommandOptionType::String, names::STATE, description)
+        .add_string_choice(i18n::plain(Key::StateOn), names::ON)
+        .add_string_choice(i18n::plain(Key::StateOff), names::OFF)
+}
+
+/// `/efect`: `sunet` is a fixed list of the loaded effects (label shown, id sent back),
+/// or autocomplete past 25 of them (or with none loaded).
+fn effect_command(effects: &Effects) -> CreateCommand {
+    let mut sound = option(CommandOptionType::String, names::SOUND, Key::OptSound);
+    if effects.as_choices() {
+        for e in effects.list() {
+            sound = sound.add_string_choice(e.label.as_str(), e.id.as_str());
+        }
+    } else {
+        sound = sound.set_autocomplete(true).max_length(100);
+    }
+    command(names::EFFECT, Key::CmdEffect)
+        .add_option(sound)
+        .add_option(state_option(Key::OptEffectState))
+}
+
 /// All slash commands, for registration. Registering them replaces the whole set (bulk
 /// overwrite), so commands no longer listed here disappear.
-pub fn definitions() -> Vec<CreateCommand> {
+pub fn definitions(effects: &Effects) -> Vec<CreateCommand> {
     vec![
         command(names::RADIO, Key::CmdRadio),
         command(names::STOP, Key::CmdStop),
@@ -78,11 +108,8 @@ pub fn definitions() -> Vec<CreateCommand> {
                     // Owners may write up to 200; everyone else is held to 80 by the filter.
                     .max_length(moderation::OWNER_MAX_TEXT_CHARS as u16),
             )
-            .add_option(
-                option(CommandOptionType::String, names::STATE, Key::OptState)
-                    .add_string_choice(i18n::plain(Key::StateOn), names::ON)
-                    .add_string_choice(i18n::plain(Key::StateOff), names::OFF),
-            ),
+            .add_option(state_option(Key::OptState)),
+        effect_command(effects),
     ]
 }
 
@@ -100,10 +127,14 @@ pub fn owner_definitions() -> Vec<CreateCommand> {
 /// `DEV_GUILD_ID`, the owners' commands on `OWNER_GUILD_ID`, both together when they are
 /// the same guild (two overwrites of one guild would wipe each other). No owner guild:
 /// the owners' commands are registered nowhere.
-pub fn guild_command_sets(dev: Option<u64>, owner: Option<u64>) -> Vec<(u64, Vec<CreateCommand>)> {
+pub fn guild_command_sets(
+    dev: Option<u64>,
+    owner: Option<u64>,
+    effects: &Effects,
+) -> Vec<(u64, Vec<CreateCommand>)> {
     let mut sets: Vec<(u64, Vec<CreateCommand>)> = Vec::new();
     if let Some(dev) = dev {
-        sets.push((dev, definitions()));
+        sets.push((dev, definitions(effects)));
     }
     if let Some(owner) = owner {
         match sets.iter_mut().find(|(g, _)| *g == owner) {
@@ -128,6 +159,7 @@ pub async fn handle(
         names::VOLUME => volume(ctx, cmd, player).await,
         names::DEDICATION => dedicate(ctx, cmd, player, config).await,
         names::REMOVE => remove(ctx, cmd, player, config).await,
+        names::EFFECT => effect(ctx, cmd, player, config).await,
         other => {
             debug!(command = other, "unknown command");
             Ok(())
@@ -146,6 +178,19 @@ pub fn autocomplete_choices(command: &str, option: &str, typed: &str) -> Vec<Aut
     dedication::suggest(typed, i18n::random())
         .into_iter()
         .map(|line| AutocompleteChoice::new(line, line))
+        .collect()
+}
+
+/// `/efect sunet:` autocomplete (only used past 25 effects): labels matching what was
+/// typed, the id as the value.
+pub fn effect_choices(effects: &Effects, option: &str, typed: &str) -> Vec<AutocompleteChoice> {
+    if option != names::SOUND {
+        return Vec::new();
+    }
+    effects
+        .suggest(typed)
+        .into_iter()
+        .map(|e| AutocompleteChoice::new(e.label.as_str(), e.id.as_str()))
         .collect()
 }
 
@@ -178,6 +223,8 @@ pub async fn autocomplete(
             };
             removal_choices(&candidates, focused.value)
         }
+    } else if cmd.data.name == names::EFFECT {
+        effect_choices(player.effects(), focused.name, focused.value)
     } else {
         autocomplete_choices(&cmd.data.name, focused.name, focused.value)
     };
@@ -678,17 +725,8 @@ async fn dedications(
     let Some(guild_id) = cmd.guild_id else {
         return reply(ctx, cmd, &i18n::say(Key::GuildOnly, &[])).await;
     };
-    // Server admins (Manage Server) and the bot owners may flip the switch.
-    let allowed = config.is_owner(cmd.user.id.get())
-        || cmd
-            .member
-            .as_ref()
-            .and_then(|m| m.permissions)
-            .is_some_and(|p| p.manage_guild());
-    let on = match str_option(cmd, names::STATE) {
-        Some(names::ON) if allowed => true,
-        Some(names::OFF) if allowed => false,
-        _ => return reply(ctx, cmd, &i18n::say(Key::DedicationsNeedPermission, &[])).await,
+    let Some(on) = switch_value(cmd, config) else {
+        return reply(ctx, cmd, &i18n::say(Key::DedicationsNeedPermission, &[])).await;
     };
     defer(ctx, cmd).await?;
     player.set_dedications(guild_id, on).await;
@@ -698,6 +736,110 @@ async fn dedications(
         Key::DedicationsTurnedOff
     };
     edit(ctx, cmd, &i18n::say(key, &[])).await
+}
+
+/// `stare:on|off` of a server switch, if the caller may flip it: server admins (Manage
+/// Server) and the bot owners.
+fn switch_value(cmd: &CommandInteraction, config: &Config) -> Option<bool> {
+    let allowed = config.is_owner(cmd.user.id.get())
+        || cmd
+            .member
+            .as_ref()
+            .and_then(|m| m.permissions)
+            .is_some_and(|p| p.manage_guild());
+    match str_option(cmd, names::STATE) {
+        Some(names::ON) if allowed => Some(true),
+        Some(names::OFF) if allowed => Some(false),
+        _ => None,
+    }
+}
+
+/// How long `/efect` may wait for the guild (a voice join can hold it for seconds)
+/// before it answers "try again": Discord wants the answer within 3 s.
+const EFFECT_WAIT: Duration = Duration::from_millis(2000);
+
+/// `/efect sunet:<id>`: a sound effect over the radio. The success line is public (the
+/// whole table hears it anyway), refusals are only for the caller.
+async fn effect(
+    ctx: &Context,
+    cmd: &CommandInteraction,
+    player: &Arc<Player>,
+    config: &Config,
+) -> serenity::Result<()> {
+    let Some(guild_id) = cmd.guild_id else {
+        return reply(ctx, cmd, &i18n::say(Key::GuildOnly, &[])).await;
+    };
+    let say = |key: Key| i18n::say(key, &[]);
+    // `/efect stare:on|off`: the server switch (admins and owners).
+    if str_option(cmd, names::STATE).is_some() {
+        let Some(on) = switch_value(cmd, config) else {
+            return reply(ctx, cmd, &say(Key::EffectsNeedPermission)).await;
+        };
+        defer(ctx, cmd).await?;
+        player.set_effects(guild_id, on).await;
+        let key = if on {
+            Key::EffectsTurnedOn
+        } else {
+            Key::EffectsTurnedOff
+        };
+        return edit(ctx, cmd, &say(key)).await;
+    }
+    if !config.effects_enabled {
+        return reply(ctx, cmd, &say(Key::EffectsOffGlobal)).await;
+    }
+    if !player.store().effects(guild_id.get()) {
+        return reply(ctx, cmd, &say(Key::EffectsOffHere)).await;
+    }
+    let Some(id) = str_option(cmd, names::SOUND) else {
+        return reply(ctx, cmd, &say(Key::EffectUsage)).await;
+    };
+    let caller_channel = user_voice_channel(ctx, guild_id, cmd.user.id);
+    let owner = config.is_owner(cmd.user.id.get());
+    let outcome = tokio::time::timeout(
+        EFFECT_WAIT,
+        player.play_effect(guild_id, cmd.user.id, caller_channel, id, owner),
+    )
+    .await;
+    let refusal = match outcome {
+        Ok(EffectOutcome::Started(label)) => {
+            let table = dedication::table_number(guild_id.get()).to_string();
+            let text = player.line(
+                guild_id,
+                Key::EffectPlaying,
+                &[("t", &table), ("e", &label)],
+            );
+            return cmd
+                .create_response(
+                    &ctx.http,
+                    CreateInteractionResponse::Message(
+                        CreateInteractionResponseMessage::new()
+                            .content(text)
+                            .allowed_mentions(CreateAllowedMentions::new()),
+                    ),
+                )
+                .await;
+        }
+        Ok(EffectOutcome::Refused(r)) => effect_refusal(r),
+        Ok(EffectOutcome::Unknown) => say(Key::EffectUnknown),
+        Ok(EffectOutcome::Failed) => say(Key::EffectFailed),
+        Err(_) => {
+            debug!(%guild_id, "effect: guild busy, asked to retry");
+            say(Key::CannotCheck)
+        }
+    };
+    reply(ctx, cmd, &refusal).await
+}
+
+/// The caller's line for a refused effect.
+pub fn effect_refusal(refusal: Refusal) -> String {
+    let secs = |d: Duration| effects::secs_left(d).to_string();
+    match refusal {
+        Refusal::NotPlaying => i18n::say(Key::EffectNotPlaying, &[]),
+        Refusal::NotInChannel(c) => i18n::say(Key::EffectNotInChannel, &[("c", &c.to_string())]),
+        Refusal::Busy => i18n::say(Key::EffectBusy, &[]),
+        Refusal::GuildCooldown(d) => i18n::say(Key::EffectGuildCooldown, &[("n", &secs(d))]),
+        Refusal::UserCooldown(d) => i18n::say(Key::EffectUserCooldown, &[("n", &secs(d))]),
+    }
 }
 
 /// `/sterge-dedicatie care:<id>` (owners): the stored row is marked removed, and the
@@ -775,14 +917,103 @@ mod tests {
         Config::from_lookup(|k| (k == "DISCORD_TOKEN").then(|| "t".to_owned())).unwrap()
     }
 
+    /// The effects shipped in `effects/`.
+    fn shipped() -> Effects {
+        Effects::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("effects"))
+    }
+
+    #[test]
+    fn effect_command_lists_the_sounds() {
+        let json = serde_json::to_value(definitions(&shipped())).unwrap();
+        let effect = json
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "efect")
+            .unwrap()
+            .clone();
+        assert!(effect
+            .get("default_member_permissions")
+            .is_none_or(serde_json::Value::is_null));
+        let sound = &effect["options"][0];
+        assert_eq!(
+            (&sound["name"], &sound["type"]),
+            (&"sunet".into(), &3.into())
+        );
+        assert!(sound.get("required").is_none_or(|r| r == false));
+        assert!(sound.get("autocomplete").is_none_or(|a| a == false));
+        let choices: Vec<(&str, &str)> = sound["choices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| (c["name"].as_str().unwrap(), c["value"].as_str().unwrap()))
+            .collect();
+        assert_eq!(choices.len(), 8);
+        assert_eq!(choices[1], ("Avioanele americane", "avioanele-americane"));
+        assert_eq!(choices[7], ("Romanian core", "romanian-core"));
+        for (name, value) in &choices {
+            assert!((1..=100).contains(&name.chars().count()), "{name}");
+            assert!(shipped().get(value).is_some(), "{value}");
+            assert!(effects::check_label(name).is_ok(), "{name}");
+        }
+        let state = &effect["options"][1];
+        assert_eq!(state["name"], "stare");
+        assert_eq!(state["choices"].as_array().unwrap().len(), 2);
+
+        // Past 25 sounds (or none loaded): autocomplete instead of a fixed list.
+        let none = serde_json::to_value(definitions(&Effects::none())).unwrap();
+        let sound = &none[6]["options"][0];
+        assert_eq!(sound["autocomplete"], true);
+        assert!(sound
+            .get("choices")
+            .is_none_or(|c| c.as_array().is_none_or(Vec::is_empty)));
+        let json = |c: Vec<AutocompleteChoice>| serde_json::to_value(c).unwrap();
+        let hits = json(effect_choices(&shipped(), "sunet", "avioane"));
+        assert_eq!(hits.as_array().unwrap().len(), 1);
+        assert_eq!(hits[0]["name"], "Avioanele americane");
+        assert_eq!(hits[0]["value"], "avioanele-americane");
+        assert!(effect_choices(&shipped(), "stare", "o").is_empty());
+    }
+
+    #[test]
+    fn effect_refusals_say_why_and_how_long() {
+        let line = effect_refusal(Refusal::GuildCooldown(Duration::from_millis(12_300)));
+        assert!(line.contains("13s"), "{line}");
+        let line = effect_refusal(Refusal::UserCooldown(Duration::from_secs(41)));
+        assert!(line.contains("41s"), "{line}");
+        let line = effect_refusal(Refusal::NotInChannel(42));
+        assert!(line.contains("<#42>"), "{line}");
+        assert!(effect_refusal(Refusal::NotPlaying).contains("`/radio`"));
+        assert!(Key::EffectBusy
+            .pool()
+            .contains(&effect_refusal(Refusal::Busy).as_str()));
+        // The public line names the effect and the table, nothing else.
+        let line = i18n::say(
+            Key::EffectPlaying,
+            &[("t", "3"), ("e", "Avioanele americane")],
+        );
+        assert!(
+            line.contains("«Avioanele americane»") && line.contains('3'),
+            "{line}"
+        );
+    }
+
     #[test]
     fn definitions_are_romanian_without_localizations() {
-        let json = serde_json::to_value(definitions()).unwrap();
+        let json = serde_json::to_value(definitions(&shipped())).unwrap();
         let cmds = json.as_array().unwrap();
         let names: Vec<&str> = cmds.iter().filter_map(|c| c["name"].as_str()).collect();
         assert_eq!(
             names,
-            ["radio", "stop", "acum", "ajutor", "volum", "dedicatie"]
+            [
+                "radio",
+                "stop",
+                "acum",
+                "ajutor",
+                "volum",
+                "dedicatie",
+                "efect"
+            ]
         );
         // No localizations anywhere: every client sees the Romanian names.
         for c in cmds.iter().chain(
@@ -810,6 +1041,7 @@ mod tests {
             let expected = match name {
                 "volum" => 1,
                 "dedicatie" => 3,
+                "efect" => 2,
                 _ => 0,
             };
             assert_eq!(opts, expected, "{name} options");
@@ -885,6 +1117,8 @@ mod tests {
         let json = serde_json::to_value(help_embed(&cfg())).unwrap();
         assert_eq!(json["title"], "DaVinci FM · Meniu VIP");
         let menu = json["fields"][0]["value"].as_str().unwrap();
+        // The admins' on/off switches stay out of the menu.
+        assert!(!menu.contains("stare"), "{menu}");
         for cmd in [
             "`/radio`",
             "`/stop`",
@@ -892,6 +1126,7 @@ mod tests {
             "`/ajutor`",
             "`/volum`",
             "`/dedicatie`",
+            "`/efect`",
         ] {
             assert!(menu.contains(cmd), "{cmd} missing");
         }
@@ -913,10 +1148,12 @@ mod tests {
             volume: 100,
         };
         let mut texts = vec![
-            serde_json::to_string(&definitions()).unwrap(),
+            serde_json::to_string(&definitions(&shipped())).unwrap(),
             serde_json::to_string(&help_embed(&cfg())).unwrap(),
             serde_json::to_string(&live_embed(Some("Song"), "line")).unwrap(),
             serde_json::to_string(&now_embed(&info)).unwrap(),
+            // The effect labels as shipped (also in the definitions above as choices).
+            include_str!("../effects/effects.txt").to_owned(),
         ];
         let checked = texts.len();
         // Source files which hold or build user-facing text (comments aside).
@@ -956,15 +1193,15 @@ mod tests {
 
     #[test]
     fn owner_command_only_on_the_owner_guild() {
-        let global = command_names(&definitions());
+        let global = command_names(&definitions(&shipped()));
         assert!(!global.contains(&names::REMOVE.to_owned()), "never global");
         // OWNER_GUILD_ID unset: registered nowhere.
-        assert!(guild_command_sets(None, None).is_empty());
-        let sets = guild_command_sets(Some(5), None);
+        assert!(guild_command_sets(None, None, &shipped()).is_empty());
+        let sets = guild_command_sets(Some(5), None, &shipped());
         assert_eq!(sets.len(), 1);
         assert_eq!((sets[0].0, command_names(&sets[0].1)), (5, global.clone()));
         // Its own guild: only the owners' command there.
-        let sets = guild_command_sets(Some(5), Some(6));
+        let sets = guild_command_sets(Some(5), Some(6), &shipped());
         let sets: Vec<(u64, Vec<String>)> =
             sets.iter().map(|(g, c)| (*g, command_names(c))).collect();
         assert_eq!(
@@ -972,11 +1209,11 @@ mod tests {
             [(5, global.clone()), (6, vec![names::REMOVE.to_owned()])]
         );
         assert_eq!(
-            command_names(&guild_command_sets(None, Some(6))[0].1),
+            command_names(&guild_command_sets(None, Some(6), &shipped())[0].1),
             [names::REMOVE]
         );
         // Same guild as DEV_GUILD_ID: one merged overwrite, neither wipes the other.
-        let sets = guild_command_sets(Some(7), Some(7));
+        let sets = guild_command_sets(Some(7), Some(7), &shipped());
         assert_eq!(sets.len(), 1);
         let mut merged = global;
         merged.push(names::REMOVE.to_owned());

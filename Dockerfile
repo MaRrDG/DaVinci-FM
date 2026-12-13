@@ -32,12 +32,16 @@ RUN apt-get update \
     && mkdir -p /data \
     && chown 10001:10001 /data
 COPY --from=builder /usr/local/bin/davinci-fm /usr/local/bin/davinci-fm
+# Sound effects for /efect (effects.txt + Ogg Opus clips), read once at startup. Read-only
+# for the bot; to add one, add the file and its line and rebuild.
+COPY effects /usr/local/share/davinci-fm/effects
 # Fewer glibc malloc arenas keeps RSS low with many threads.
 # STATE_FILE: sessions to resume after a restart and per-server settings, on the /data
 # volume (created above, owned by the bot's user so a fresh named volume is writable).
 ENV MALLOC_ARENA_MAX=2 \
     HTTP_BIND=0.0.0.0:8080 \
     STATE_FILE=/data/state.json \
+    EFFECTS_DIR=/usr/local/share/davinci-fm/effects \
     RUST_LOG=info
 USER davinci
 VOLUME /data

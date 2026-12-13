@@ -5,6 +5,7 @@ mod commands;
 mod config;
 mod db;
 mod dedication;
+mod effects;
 mod handler;
 mod hub;
 mod i18n;
@@ -166,6 +167,19 @@ async fn run(config: Arc<Config>) -> ExitCode {
         board.clone(),
         config.retention_days,
     ));
+    // Sound effects for /efect, read once into memory (about 1 MB). Never fatal.
+    let effects = Arc::new(if config.web_only || !config.effects_enabled {
+        effects::Effects::none()
+    } else {
+        effects::Effects::load(&config.effects_dir)
+    });
+    info!(
+        enabled = config.effects_enabled,
+        loaded = effects.list().len(),
+        guild_cooldown_secs = config.effect_limits.guild.as_secs(),
+        user_cooldown_secs = config.effect_limits.user.as_secs(),
+        "sound effects (/efect, EFFECTS=0 disables)"
+    );
     let player = Arc::new(Player::new(
         songbird.clone(),
         hub,
@@ -174,6 +188,7 @@ async fn run(config: Arc<Config>) -> ExitCode {
         board.clone(),
         db,
         stats.clone(),
+        effects,
         &config,
     ));
     player.watch_hub(hub_events);

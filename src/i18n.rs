@@ -37,7 +37,7 @@ keys! {
     // Command registration.
     CmdRadio, CmdStop, CmdNow, CmdHelp, CmdVolume, OptLevel,
     CmdDedication, OptFor, OptMessage, OptState, StateOn, StateOff,
-    CmdRemoveDedication, OptWhich,
+    CmdRemoveDedication, OptWhich, CmdEffect, OptSound, OptEffectState,
     // Owners: removing a dedication.
     RemoveNotOwner, RemoveInvalid, RemoveDone, RemoveNotFound,
     // User dedications.
@@ -50,6 +50,10 @@ keys! {
     RejectLength,
     DedicationsTurnedOn, DedicationsTurnedOff, DedicationsNeedPermission,
     DedicationNow, DedicationNowNone, DedicationUsage,
+    // Sound effects.
+    EffectPlaying, EffectsOffGlobal, EffectsOffHere, EffectNotPlaying, EffectNotInChannel,
+    EffectBusy, EffectGuildCooldown, EffectUserCooldown, EffectUnknown, EffectUsage,
+    EffectFailed, EffectsTurnedOn, EffectsTurnedOff, EffectsNeedPermission,
 }
 
 impl Key {
@@ -236,6 +240,7 @@ impl Key {
                  `/acum` · ce se aude acum. Ca să știi ce ceri la dedicație.\n\
                  `/volum` · volumul pe server, de la 1 la 150. De la șoaptă la nuntă.\n\
                  `/dedicatie` · o dedicație pentru cineva de pe server, din canalul de voce: alegi din listă sau scrii tu. Una la 2 minute; apare în Live, în statusul botului și pe site. Fără înjurături, fără linkuri, fără reclame. Pentru frați, dușmani și cumnați.\n\
+                 `/efect` · un efect sonor peste muzică, din canalul de voce. Muzica se dă mai încet cât ține. Cu pauză între ele, ca la nunțile de calitate.\n\
                  `/ajutor` · meniul ăsta. Pentru cumnatul venit prima oară.",
             ],
             HelpBill => &["Nota de plată: 0 lei. Bacșișul se dă în respect."],
@@ -259,6 +264,9 @@ impl Key {
             StateOff => &["off"],
             CmdRemoveDedication => &["Doar proprietarii botului: scoate o dedicație de pe site și din status"],
             OptWhich => &["Dedicația de scos, aleasă din listă (#număr)"],
+            CmdEffect => &["Un efect sonor peste muzică, pentru tot canalul"],
+            OptSound => &["Sunetul, ales din listă"],
+            OptEffectState => &["on sau off: pornește sau oprește efectele pe server (doar adminii)"],
 
             RemoveNotOwner => &["Comanda e rezervată proprietarilor botului."],
             RemoveInvalid => &["Alege dedicația din listă: numărul ei, de forma #123."],
@@ -343,6 +351,44 @@ impl Key {
             DedicationsTurnedOn => &["Dedicațiile sunt pornite pe acest server."],
             DedicationsTurnedOff => &["Dedicațiile sunt oprite pe acest server. Cele aflate la rând au fost șterse."],
             DedicationsNeedPermission => &["Doar cine are permisiunea Manage Server poate porni sau opri dedicațiile. Cere unui administrator."],
+
+            // Public reply: `{t}` the server's table number, `{e}` the effect's label.
+            EffectPlaying => &[
+                "Masa {t} a cerut: «{e}». Lăutarii execută.",
+                "La cererea mesei {t}: «{e}». Plătit cash, servit pe loc.",
+                "Masa {t} a dat comanda: «{e}». Muzica se dă mai încet, vorbește artistul.",
+                "Din partea mesei {t}: «{e}». Să se audă până la bar.",
+                "Masa {t} a trimis la scenă: «{e}». Respect pentru alegere.",
+            ],
+            EffectsOffGlobal => &["Efectele sonore sunt oprite momentan."],
+            EffectsOffHere => &[
+                "Efectele sonore sunt oprite pe acest server. Un admin le poate porni cu `/efect stare:on`.",
+            ],
+            EffectNotPlaying => &[
+                "Efectele se dau doar peste muzică. Pornește radioul cu `/radio`, apoi `/efect`.",
+            ],
+            EffectNotInChannel => &[
+                "Intră în <#{c}> ca să dai un efect. Se comandă de la masă, nu de la garderobă.",
+            ],
+            EffectBusy => &[
+                "Se aude deja un efect. Așteaptă să se termine, nici lăutarii nu cântă două deodată.",
+                "Un efect pe rând. Lasă-l pe ăsta să se termine, apoi comanzi tu.",
+            ],
+            EffectGuildCooldown => &[
+                "Efectele au nevoie de pauză. Mai așteaptă {n}s pe acest server, să-și tragă sufletul boxele.",
+                "Încă {n}s până la următorul efect pe server. Lăutarul schimbă corzile.",
+                "Mai așteaptă {n}s. Efectul bun se dă rar, ca bacșișul mare.",
+            ],
+            EffectUserCooldown => &[
+                "Ai dat un efect adineauri. Mai așteaptă {n}s, să comande și alții.",
+                "Mai așteaptă {n}s până la următorul tău efect. Nu e totul pe banii tăi.",
+            ],
+            EffectUnknown => &["Nu știu sunetul ăsta. Alege unul din listă."],
+            EffectUsage => &["Alege un sunet din listă: `/efect sunet:...`"],
+            EffectFailed => &["Nu am reușit să pornesc efectul. Încearcă din nou."],
+            EffectsTurnedOn => &["Efectele sonore sunt pornite pe acest server."],
+            EffectsTurnedOff => &["Efectele sonore sunt oprite pe acest server."],
+            EffectsNeedPermission => &["Doar cine are permisiunea Manage Server poate porni sau opri efectele. Roagă un administrator."],
         }
     }
 }
@@ -540,7 +586,9 @@ mod tests {
                 assert!(!v.trim().is_empty(), "{key:?} empty variant");
             }
             // A placeholder used by one variant is used by all of them.
-            for name in ["{c}", "{n}", "{s}", "{a}", "{t}", "{m}", "{x}", "{site}"] {
+            for name in [
+                "{c}", "{n}", "{s}", "{a}", "{t}", "{m}", "{x}", "{e}", "{site}",
+            ] {
                 if pool.iter().any(|v| v.contains(name)) {
                     assert!(
                         pool.iter().all(|v| v.contains(name)),
@@ -563,6 +611,8 @@ mod tests {
             (VolumeNormal, 3, 5),
             (VolumeLoud, 3, 5),
             (NowLine, 3, 5),
+            (EffectPlaying, 4, 6),
+            (EffectGuildCooldown, 2, 4),
             // Leaving has the biggest pools.
             (Stopped, 8, 10),
             (AutoLeft, 8, 10),
@@ -685,6 +735,22 @@ mod tests {
             }
         }
         assert!(plain(RejectLength).contains("80"));
+        // Effect refusals: the seconds left, the channel, or how to get going.
+        for key in [EffectGuildCooldown, EffectUserCooldown] {
+            for v in key.pool() {
+                assert!(v.contains("{n}s"), "{v}");
+            }
+        }
+        for v in EffectNotPlaying.pool() {
+            assert!(v.contains("`/radio`"), "{v}");
+        }
+        for v in EffectNotInChannel.pool() {
+            assert!(v.contains("<#{c}>"), "{v}");
+        }
+        for v in EffectPlaying.pool() {
+            assert!(v.contains("{t}") && v.contains("«{e}»"), "{v}");
+        }
+        assert!(plain(EffectsOffHere).contains("`/efect stare:on`"));
     }
 
     #[test]
@@ -702,6 +768,9 @@ mod tests {
             Key::OptState,
             Key::CmdRemoveDedication,
             Key::OptWhich,
+            Key::CmdEffect,
+            Key::OptSound,
+            Key::OptEffectState,
         ] {
             let n = plain(key).chars().count();
             assert!((1..=100).contains(&n), "{key:?}: {n} chars");

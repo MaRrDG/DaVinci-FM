@@ -1,9 +1,9 @@
 //! Small persistent state (`STATE_FILE`, a JSON file): what survives a restart.
 //!
 //! Per guild: where the bot was playing (voice and text channel), the volume and whether
-//! dedications are on. Written atomically (temp file + rename) on every change. A missing,
-//! corrupt or unwritable file only costs persistence: the bot logs a warning and carries
-//! on with what it has in memory.
+//! dedications and sound effects are on. Written atomically (temp file + rename) on every
+//! change. A missing, corrupt or unwritable file only costs persistence: the bot logs a
+//! warning and carries on with what it has in memory.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -31,6 +31,8 @@ struct GuildState {
     volume: u16,
     #[serde(default = "yes")]
     dedications: bool,
+    #[serde(default = "yes")]
+    effects: bool,
 }
 
 fn default_volume() -> u16 {
@@ -47,6 +49,7 @@ impl Default for GuildState {
             playing: None,
             volume: DEFAULT_VOLUME,
             dedications: true,
+            effects: true,
         }
     }
 }
@@ -185,6 +188,15 @@ impl Store {
 
     pub fn set_dedications(&self, guild: u64, on: bool) {
         self.update(guild, |g| g.dedications = on);
+    }
+
+    /// `/efect stare:on|off` (on unless the server's admins turned it off).
+    pub fn effects(&self, guild: u64) -> bool {
+        self.get(guild).effects
+    }
+
+    pub fn set_effects(&self, guild: u64, on: bool) {
+        self.update(guild, |g| g.effects = on);
     }
 
     pub fn playing(&self, guild: u64) -> Option<Playing> {
@@ -344,7 +356,31 @@ mod tests {
             })
         );
         assert_eq!((store.volume(5), store.dedications(5)), (100, true));
+        // Files from before /efect: effects on.
+        assert!(store.effects(5) && store.effects(6));
         assert_eq!(store.volume(6), 20);
+    }
+
+    #[test]
+    fn effects_switch_persists() {
+        let dir = TempDir::new("effects");
+        let store = Store::open(&dir.file());
+        assert!(store.effects(8), "on by default");
+        store.set_effects(8, false);
+        store.set_volume(9, 70);
+        drop(store);
+        let store = Store::open(&dir.file());
+        assert!(!store.effects(8));
+        assert!(store.effects(9) && store.dedications(8));
+        // Back on: the guild's entry is back to defaults and dropped from the file.
+        store.set_effects(8, true);
+        let json = std::fs::read_to_string(dir.file()).unwrap();
+        assert!(!json.contains("\"8\""), "{json}");
+        assert!(Store::open(&dir.file()).effects(8));
+        // Leaving the guild forgets the switch.
+        store.set_effects(8, false);
+        store.remove_guild(8);
+        assert!(Store::open(&dir.file()).effects(8));
     }
 
     #[test]

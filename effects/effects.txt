@@ -1,0 +1,22 @@
+# Sound effects for /efect, one per line:  id | file | label
+#
+# id:    lower-case letters, digits and hyphens, at most 50 characters, unique (the value
+#        Discord sends back; changing it breaks nothing but is pointless).
+# file:  an Ogg Opus file in this folder: 48 kHz, stereo, 20 ms frames, at most 15 s,
+#        loudness-normalised to about -16 LUFS. For example:
+#          ffmpeg -i in.wav -af loudnorm=I=-16:TP=-1.5 -ar 48000 -ac 2 \
+#                 -c:a libopus -b:a 96k -frame_duration 20 out.ogg
+# label: what the choice list shows, 1 to 100 characters, Romanian, no emoji and never
+#        the source station's name.
+#
+# Read once at startup: add a file and a line here, then restart the bot. Up to 25
+# effects are offered as a fixed choice list, more as autocomplete.
+
+am-pofta-de-baut     | am-pofta-de-baut.ogg     | Am poftă de băut
+avioanele-americane  | avioanele-americane.ogg  | Avioanele americane
+lumea-perversa       | lumea-perversa.ogg       | Ce perversă e lumea și rea
+zece-mii-de-euro     | zece-mii-de-euro.ogg     | 10.000 de euro pe o dedicație
+dedicatie-fara-numar | dedicatie-fara-numar.ogg | Dedicație fără număr
+mireasa-si-amanta    | mireasa-si-amanta.ogg    | Pentru mireasă și amantă
+gagicar              | gagicar.ogg              | Gagicar, că așa vreau eu
+romanian-core        | romanian-core.ogg        | Romanian core

@@ -406,9 +406,22 @@ impl Hub {
     }
 }
 
-/// Symphonia "container" over a subscriber: one Opus packet per 20 ms, never blocking.
-struct OpusFeed {
-    sub: Subscriber,
+/// Where an Opus feed takes its next 20 ms frame from: a hub subscriber (the radio), or
+/// a sound effect held in memory (`effects`).
+pub trait Frames: Send + Sync + 'static {
+    /// The next frame. Must not block: songbird's mixer calls it once per 20 ms.
+    fn pull(&mut self) -> Pull;
+}
+
+impl Frames for Subscriber {
+    fn pull(&mut self) -> Pull {
+        Subscriber::pull(self)
+    }
+}
+
+/// Symphonia "container" over [`Frames`]: one Opus packet per 20 ms, never blocking.
+struct OpusFeed<F> {
+    frames: F,
     track: Track,
     meta: MetadataLog,
     ts: u64,
@@ -425,7 +438,7 @@ fn opus_params() -> CodecParameters {
     params
 }
 
-impl FormatReader for OpusFeed {
+impl<F: Frames> FormatReader for OpusFeed<F> {
     fn try_new(_source: MediaSourceStream, _options: &FormatOptions) -> SymphResult<Self> {
         Err(SymphError::Unsupported(
             "the hub feed is not read from a byte stream",
@@ -451,7 +464,7 @@ impl FormatReader for OpusFeed {
     fn next_packet(&mut self) -> SymphResult<Packet> {
         let ts = self.ts;
         let dur = FRAME_SAMPLES as u64;
-        let packet = match self.sub.pull() {
+        let packet = match self.frames.pull() {
             Pull::Audio(frame) => Packet::new_from_slice(0, ts, dur, &frame),
             Pull::Silence => Packet::new_from_slice(0, ts, dur, &SILENCE),
             Pull::Closed => {
@@ -471,8 +484,14 @@ impl FormatReader for OpusFeed {
 
 /// A songbird input playing a subscriber. It is Opus-coded with 20 ms frames, so songbird
 /// forwards the hub's frames as they are while the track is alone at volume 1.0, and
-/// decodes and re-encodes them itself otherwise (`/volum`).
+/// decodes and re-encodes them itself otherwise (`/volum`, or a sound effect on top).
 pub fn input(sub: Subscriber) -> Result<Input, String> {
+    opus_input(sub)
+}
+
+/// A songbird input over any source of 20 ms Opus frames (48 kHz stereo). The track
+/// ends (`TrackEvent::End`) once the source returns [`Pull::Closed`].
+pub fn opus_input(frames: impl Frames) -> Result<Input, String> {
     use songbird::input::codecs::{get_codec_registry, get_probe};
 
     let params = opus_params();
@@ -497,7 +516,7 @@ pub fn input(sub: Subscriber) -> Result<Input, String> {
         .metadata;
     let parsed = Parsed {
         format: Box::new(OpusFeed {
-            sub,
+            frames,
             track: Track::new(0, params),
             meta: MetadataLog::default(),
             ts: 0,

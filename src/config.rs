@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::dedication::Switches;
+use crate::effects::Limits;
 
 use crate::upstream::{OpusSettings, MAX_OPUS_BITRATE, MIN_OPUS_BITRATE};
 
@@ -17,6 +18,12 @@ pub const DEFAULT_STATE_FILE: &str = "/data/state.json";
 /// File name of the dedication database, next to the state file unless `DB_PATH` is set.
 pub const DEFAULT_DB_FILE: &str = "davinci.db";
 pub const DEFAULT_RETENTION_DAYS: u64 = 90;
+/// Sound effects: the folder with `effects.txt` (relative to the working directory).
+pub const DEFAULT_EFFECTS_DIR: &str = "effects";
+pub const DEFAULT_EFFECT_COOLDOWN_SECS: u64 = 30;
+pub const DEFAULT_EFFECT_USER_COOLDOWN_SECS: u64 = 60;
+/// Cooldowns longer than a day are surely a typo.
+const MAX_COOLDOWN_SECS: u64 = 86_400;
 pub const INVITE_URL: &str = "https://discord.com/oauth2/authorize?client_id=1581330677645705361&scope=bot+applications.commands&permissions=3230720";
 
 #[derive(Clone)]
@@ -49,6 +56,12 @@ pub struct Config {
     pub retention_days: u64,
     /// `OWNER_GUILD_ID`: the guild where the owners' commands are registered.
     pub owner_guild_id: Option<u64>,
+    /// `EFFECTS`: `/efect` on (default) or off everywhere.
+    pub effects_enabled: bool,
+    /// `EFFECTS_DIR`: where `effects.txt` and the clips are.
+    pub effects_dir: PathBuf,
+    /// `EFFECT_COOLDOWN_SECS` / `EFFECT_USER_COOLDOWN_SECS`.
+    pub effect_limits: Limits,
 }
 
 // Never print the token.
@@ -71,6 +84,9 @@ impl fmt::Debug for Config {
             .field("db_path", &self.db_path)
             .field("retention_days", &self.retention_days)
             .field("owner_guild_id", &self.owner_guild_id)
+            .field("effects_enabled", &self.effects_enabled)
+            .field("effects_dir", &self.effects_dir)
+            .field("effect_limits", &self.effect_limits)
             .finish()
     }
 }
@@ -171,6 +187,26 @@ impl Config {
             public_text: switch("DEDICATIONS_PUBLIC_TEXT"),
         };
         let (owner_ids, owner_ids_invalid) = parse_ids(non_empty("OWNER_IDS").as_deref());
+        let cooldown = |key: &str, default: u64| {
+            match non_empty(key) {
+            Some(v) => v
+                .parse::<u64>()
+                .ok()
+                .filter(|s| *s <= MAX_COOLDOWN_SECS)
+                .map(Duration::from_secs)
+                .ok_or_else(|| {
+                    format!("{key} must be a whole number of seconds from 0 to {MAX_COOLDOWN_SECS}, got {v:?}")
+                }),
+            None => Ok(Duration::from_secs(default)),
+        }
+        };
+        let effect_limits = Limits {
+            guild: cooldown("EFFECT_COOLDOWN_SECS", DEFAULT_EFFECT_COOLDOWN_SECS)?,
+            user: cooldown(
+                "EFFECT_USER_COOLDOWN_SECS",
+                DEFAULT_EFFECT_USER_COOLDOWN_SECS,
+            )?,
+        };
         let state_file =
             PathBuf::from(non_empty("STATE_FILE").unwrap_or_else(|| DEFAULT_STATE_FILE.to_owned()));
         let site_url = non_empty("SITE_URL")
@@ -197,6 +233,11 @@ impl Config {
             owner_ids_invalid,
             retention_days,
             owner_guild_id,
+            effects_enabled: switch("EFFECTS"),
+            effects_dir: PathBuf::from(
+                non_empty("EFFECTS_DIR").unwrap_or_else(|| DEFAULT_EFFECTS_DIR.to_owned()),
+            ),
+            effect_limits,
         })
     }
 
@@ -378,6 +419,39 @@ mod tests {
             assert!(cfg(&[("DISCORD_TOKEN", "t"), ("DEDICATION_RETENTION_DAYS", bad)]).is_err());
         }
         assert!(cfg(&[("DISCORD_TOKEN", "t"), ("OWNER_GUILD_ID", "abc")]).is_err());
+    }
+
+    #[test]
+    fn sound_effects() {
+        let c = cfg(&[("DISCORD_TOKEN", "t")]).unwrap();
+        assert!(c.effects_enabled);
+        assert_eq!(c.effects_dir, PathBuf::from("effects"));
+        assert_eq!(
+            c.effect_limits,
+            Limits {
+                guild: Duration::from_secs(30),
+                user: Duration::from_secs(60)
+            }
+        );
+        let c = cfg(&[
+            ("DISCORD_TOKEN", "t"),
+            ("EFFECTS", "0"),
+            ("EFFECTS_DIR", "/usr/local/share/davinci-fm/effects"),
+            ("EFFECT_COOLDOWN_SECS", "0"),
+            ("EFFECT_USER_COOLDOWN_SECS", "120"),
+        ])
+        .unwrap();
+        assert!(!c.effects_enabled);
+        assert_eq!(
+            c.effects_dir,
+            PathBuf::from("/usr/local/share/davinci-fm/effects")
+        );
+        assert_eq!(c.effect_limits.guild, Duration::ZERO);
+        assert_eq!(c.effect_limits.user, Duration::from_secs(120));
+        for bad in ["-1", "x", "86401", "1.5"] {
+            assert!(cfg(&[("DISCORD_TOKEN", "t"), ("EFFECT_COOLDOWN_SECS", bad)]).is_err());
+            assert!(cfg(&[("DISCORD_TOKEN", "t"), ("EFFECT_USER_COOLDOWN_SECS", bad)]).is_err());
+        }
     }
 
     #[test]

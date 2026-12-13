@@ -42,7 +42,9 @@ impl Handler {
         }
         // Bulk overwrite: the registered set becomes exactly `definitions()`, so renamed
         // or removed commands disappear (globally and on the dev guild).
-        match Command::set_global_commands(&ctx.http, commands::definitions()).await {
+        match Command::set_global_commands(&ctx.http, commands::definitions(self.player.effects()))
+            .await
+        {
             Ok(cmds) => info!(count = cmds.len(), "global commands registered"),
             Err(e) => {
                 warn!(error = %e, "global command registration failed");
@@ -51,9 +53,11 @@ impl Handler {
         }
         // The full set on DEV_GUILD_ID, the owners' commands on OWNER_GUILD_ID only (one
         // overwrite per guild, merged when both are the same guild).
-        for (id, set) in
-            commands::guild_command_sets(self.config.dev_guild_id, self.config.owner_guild_id)
-        {
+        for (id, set) in commands::guild_command_sets(
+            self.config.dev_guild_id,
+            self.config.owner_guild_id,
+            self.player.effects(),
+        ) {
             let guild_id = GuildId::new(id);
             match guild_id.set_commands(&ctx.http, set).await {
                 Ok(cmds) => info!(%guild_id, count = cmds.len(), "guild commands registered"),

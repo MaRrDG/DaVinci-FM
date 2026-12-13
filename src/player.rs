@@ -24,6 +24,7 @@ use tracing::{debug, info, warn};
 use crate::config::Config;
 use crate::db::Db;
 use crate::dedication::{self, Board, Dedication, Limited, Sent};
+use crate::effects::{self, Cooldowns, Effects, Refusal, Request};
 use crate::hub::{self, Hub, HubEvent};
 use crate::i18n::{self, Key};
 use crate::nowplaying::NowCache;
@@ -41,6 +42,9 @@ pub const COMMAND_COOLDOWN: Duration = Duration::from_secs(3);
 /// How long one house "dedication" joke stays in the Live message. Together with the
 /// dedication slot this keeps message edits to one every few minutes per guild.
 pub const JOKE_EVERY: Duration = Duration::from_secs(300);
+/// After an effect's length plus this, its end is assumed even without songbird's event
+/// (covers the pacer's delay and a slow start).
+const EFFECT_GRACE: Duration = Duration::from_secs(2);
 
 /// Shared HTTP client for the stream and `/currentsong`.
 /// No total timeout (streams are endless); a read timeout catches stalled streams.
@@ -72,6 +76,15 @@ pub struct Session {
     poller: Option<JoinHandle<()>>,
     leave_timer: Option<JoinHandle<()>>,
     mute_timer: Option<JoinHandle<()>>,
+    /// The sound effect playing over the radio, if any (one at a time).
+    effect: Option<PlayingEffect>,
+}
+
+/// A sound effect on a guild's call: a second songbird track next to the radio.
+struct PlayingEffect {
+    /// Tells this effect's end events from those of an earlier one.
+    seq: u64,
+    track: TrackHandle,
 }
 
 #[derive(Default)]
@@ -117,6 +130,17 @@ pub enum DedicateOutcome {
     Limited(Limited),
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum EffectOutcome {
+    /// Playing now; the label of the effect.
+    Started(String),
+    Refused(Refusal),
+    /// Not in the manifest.
+    Unknown,
+    /// Songbird would not take the track.
+    Failed,
+}
+
 /// What `/acum` shows.
 pub struct NowInfo {
     pub song: Option<String>,
@@ -159,6 +183,11 @@ pub struct Player {
     last_lines: StdMutex<HashMap<(GuildId, Key), usize>>,
     cache: OnceLock<Arc<Cache>>,
     next_id: AtomicU64,
+    /// Sound effects loaded at startup (`EFFECTS_DIR`).
+    effects: Arc<Effects>,
+    /// When each guild and user may have the next effect.
+    effect_cooldowns: StdMutex<Cooldowns>,
+    effect_seq: AtomicU64,
 }
 
 fn lock_std<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -182,6 +211,7 @@ impl Player {
         board: Arc<Board>,
         db: Arc<Db>,
         stats: Arc<Stats>,
+        effects: Arc<Effects>,
         config: &Config,
     ) -> Self {
         Self {
@@ -203,7 +233,14 @@ impl Player {
             last_lines: StdMutex::default(),
             cache: OnceLock::new(),
             next_id: AtomicU64::new(1),
+            effects,
+            effect_cooldowns: StdMutex::new(Cooldowns::new(config.effect_limits)),
+            effect_seq: AtomicU64::new(1),
         }
+    }
+
+    pub fn effects(&self) -> &Arc<Effects> {
+        &self.effects
     }
 
     /// Gives the player the gateway cache (listener counts for the website).
@@ -439,6 +476,7 @@ impl Player {
             poller: None,
             leave_timer: None,
             mute_timer: None,
+            effect: None,
         };
         info!(%guild_id, %voice_channel, "starting radio");
         self.start_stream(ctx, guild_id, &mut session).await;
@@ -832,11 +870,7 @@ impl Player {
                 return VolumeOutcome::NotInChannel(s.voice_channel)
             }
             Some(s) => {
-                if let Some(track) = &s.track {
-                    if let Err(e) = track.set_volume(voice::volume_factor(level)) {
-                        debug!(%guild_id, error = %e, "set volume on track");
-                    }
-                }
+                apply_volumes(guild_id, s, level);
                 VolumeOutcome::Applied
             }
             None => VolumeOutcome::Stored,
@@ -844,6 +878,135 @@ impl Player {
         self.store.set_volume(guild_id.get(), level);
         info!(%guild_id, level, "volume changed");
         outcome
+    }
+
+    /// `/efect sunet:<id>`: plays a sound effect over the radio in this guild, with the
+    /// radio ducked to [`effects::DUCK`] of the guild's volume until it ends.
+    ///
+    /// Cancel-safe up to the moment the track is added (the caller may time out): nothing
+    /// is changed before both locks are held, and nothing is awaited after.
+    pub async fn play_effect(
+        self: &Arc<Self>,
+        guild_id: GuildId,
+        user: UserId,
+        caller_channel: Option<ChannelId>,
+        id: &str,
+        owner: bool,
+    ) -> EffectOutcome {
+        let Some(effect) = self.effects.get(id) else {
+            return EffectOutcome::Unknown;
+        };
+        let slot_arc = self.slot(guild_id);
+        let mut slot = slot_arc.lock().await;
+        let session = slot.session.as_mut();
+        let request = Request {
+            playing_in: session
+                .as_ref()
+                .filter(|s| s.track.is_some())
+                .map(|s| s.voice_channel.get()),
+            caller_in: caller_channel.map(ChannelId::get),
+            busy: session.as_ref().is_some_and(|s| s.effect.is_some()),
+            owner,
+        };
+        let admitted = lock_std(&self.effect_cooldowns).admit(
+            guild_id.get(),
+            user.get(),
+            request,
+            Instant::now(),
+        );
+        if let Err(refusal) = admitted {
+            return EffectOutcome::Refused(refusal);
+        }
+        let (Some(session), Some(call)) = (session, self.songbird.get(guild_id)) else {
+            return EffectOutcome::Refused(Refusal::NotPlaying);
+        };
+        let input = match effect.input() {
+            Ok(input) => input,
+            Err(e) => {
+                warn!(%guild_id, effect = %effect.id, error = %e, "cannot build the effect input");
+                return EffectOutcome::Failed;
+            }
+        };
+        let mut call = call.lock().await;
+        // From here on nothing is awaited.
+        let level = self.store.volume(guild_id.get());
+        let factor = voice::volume_factor(level);
+        // Duck first, so the clip never starts over the radio at full volume.
+        if let Some(radio) = &session.track {
+            let _ = radio.set_volume(effects::radio_volume(factor, true));
+        }
+        // A second live track: songbird stops forwarding the hub's frames for this guild
+        // and decodes, mixes and re-encodes both until the effect ends.
+        let handle = call.play(Track::from(input).volume(factor));
+        drop(call);
+        let seq = self.effect_seq.fetch_add(1, Ordering::Relaxed);
+        let ended = EffectEnded {
+            player: Arc::clone(self),
+            guild_id,
+            session_id: session.id,
+            seq,
+        };
+        let results = [
+            handle.add_event(Event::Track(TrackEvent::End), ended.clone()),
+            handle.add_event(Event::Track(TrackEvent::Error), ended),
+        ];
+        if results.iter().any(Result::is_err) {
+            warn!(%guild_id, effect = %effect.id, "could not attach effect events");
+            let _ = handle.stop();
+            apply_volumes(guild_id, session, level);
+            return EffectOutcome::Failed;
+        }
+        session.effect = Some(PlayingEffect { seq, track: handle });
+        apply_volumes(guild_id, session, level);
+        let now = Instant::now();
+        let length = effect.duration();
+        lock_std(&self.effect_cooldowns).started(guild_id.get(), user.get(), now, length);
+        // Should the end event never come (track stuck, events lost), the radio is
+        // brought back up shortly after the clip's length anyway.
+        let player = Arc::clone(self);
+        let session_id = session.id;
+        tokio::spawn(async move {
+            tokio::time::sleep(length + EFFECT_GRACE).await;
+            player.on_effect_ended(guild_id, session_id, seq).await;
+        });
+        // The user's choice is the effect id from the manifest, never free text.
+        info!(%guild_id, effect = %effect.id, owner, "effect playing");
+        EffectOutcome::Started(effect.label.clone())
+    }
+
+    /// The effect `seq` ended, errored, was stopped, or its time ran out: the radio goes
+    /// back to the guild's volume and the guild's cooldown starts.
+    async fn on_effect_ended(&self, guild_id: GuildId, session_id: u64, seq: u64) {
+        let slot = self.slot(guild_id);
+        let mut slot = slot.lock().await;
+        let Some(session) = slot.session.as_mut().filter(|s| s.id == session_id) else {
+            return;
+        };
+        if session.effect.as_ref().is_none_or(|e| e.seq != seq) {
+            return; // handled already (End after Error, or the fallback timer)
+        }
+        if let Some(effect) = session.effect.take() {
+            // Nothing to do when it ended by itself; stops it when the timer fired first.
+            let _ = effect.track.stop();
+        }
+        apply_volumes(guild_id, session, self.store.volume(guild_id.get()));
+        lock_std(&self.effect_cooldowns).ended(guild_id.get(), Instant::now());
+        debug!(%guild_id, "effect ended, radio volume restored");
+    }
+
+    /// `/efect stare:on|off`. Turning them off stops an effect that is playing.
+    pub async fn set_effects(&self, guild_id: GuildId, on: bool) {
+        self.store.set_effects(guild_id.get(), on);
+        info!(%guild_id, on, "effects switched");
+        if on {
+            return;
+        }
+        let slot = self.slot(guild_id);
+        let slot = slot.lock().await;
+        if let Some(effect) = slot.session.as_ref().and_then(|s| s.effect.as_ref()) {
+            // Its end event restores the radio's volume.
+            let _ = effect.track.stop();
+        }
     }
 
     /// `/dedicatie`: checks where the caller is and the rate limits, then shows or queues.
@@ -1112,6 +1275,23 @@ impl crate::web::Live for Player {
     }
 }
 
+/// Sets the radio's and the effect's track volume for `/volum` `level`: the radio is
+/// ducked while an effect plays, the effect plays at the guild's level.
+fn apply_volumes(guild_id: GuildId, session: &Session, level: u16) {
+    let factor = voice::volume_factor(level);
+    let ducked = effects::radio_volume(factor, session.effect.is_some());
+    if let Some(track) = &session.track {
+        if let Err(e) = track.set_volume(ducked) {
+            debug!(%guild_id, error = %e, "set volume on track");
+        }
+    }
+    if let Some(effect) = &session.effect {
+        if let Err(e) = effect.track.set_volume(factor) {
+            debug!(%guild_id, error = %e, "set volume on effect");
+        }
+    }
+}
+
 /// The rotating line of a session's Live message: a user's dedication, else a house joke.
 fn live_line(session: &Session) -> String {
     match session.dedications.current() {
@@ -1301,6 +1481,32 @@ impl VoiceEventHandler for StreamHealthy {
         let player = Arc::clone(&self.player);
         let (g, s, a) = (self.guild_id, self.session_id, self.attempt);
         tokio::spawn(async move { player.on_stream_healthy(g, s, a).await });
+        None
+    }
+}
+
+/// End or error of a sound effect's track.
+#[derive(Clone)]
+struct EffectEnded {
+    player: Arc<Player>,
+    guild_id: GuildId,
+    session_id: u64,
+    seq: u64,
+}
+
+#[async_trait]
+impl VoiceEventHandler for EffectEnded {
+    async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
+        if let EventContext::Track(tracks) = ctx {
+            for (state, _) in *tracks {
+                if let songbird::tracks::PlayMode::Errored(e) = &state.playing {
+                    warn!(guild_id = %self.guild_id, error = %e, "effect track errored");
+                }
+            }
+        }
+        let player = Arc::clone(&self.player);
+        let (g, s, q) = (self.guild_id, self.session_id, self.seq);
+        tokio::spawn(async move { player.on_effect_ended(g, s, q).await });
         None
     }
 }

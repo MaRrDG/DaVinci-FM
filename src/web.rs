@@ -652,12 +652,16 @@ mod tests {
             "/ajutor",
             "/volum",
             "/dedicatie",
+            "/efect",
         ] {
             assert!(
                 pages.index.contains(&format!("<code>{cmd}</code>")),
                 "{cmd}"
             );
         }
+        // The effects' cooldowns are in the rules; their on/off switch is not on the page.
+        assert!(pages.index.contains("30 de secunde de pauză pe server"));
+        assert!(!pages.index.contains("stare:"));
     }
 
     #[test]

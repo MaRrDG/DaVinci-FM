@@ -1,15 +1,22 @@
 //! `--bench-audio [seconds]`: what the audio path costs in CPU, per second of audio.
 //!
 //! (a) MP3 decode + resample to 48 kHz, on real audio captured from the stream (skipped
-//!     without network), and (b) one Opus encode at several settings. Single thread, so
-//!     wall time is CPU time; each figure is the best of a few runs.
+//!     without network), (b) one Opus encode at several settings, and (c) what one guild
+//!     costs while a sound effect (`/efect`) plays over the radio: songbird decodes both
+//!     tracks, mixes them and encodes the result. Single thread, so wall time is CPU
+//!     time; each figure is the best of a few runs.
 
 use std::fmt::Write as _;
 use std::io::Cursor;
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use crate::hub::{FRAME_SAMPLES, SAMPLE_RATE};
+use songbird::driver::opus::{Channels, Decoder as OpusDecoder};
+
+use crate::config::DEFAULT_EFFECTS_DIR;
+use crate::effects::{Effects, DUCK};
+use crate::hub::{Frame, FRAME_SAMPLES, SAMPLE_RATE};
 use crate::station;
 use crate::upstream::{decode_mp3, Encoder, OpusSettings, DEFAULT_OPUS_BITRATE};
 
@@ -147,6 +154,100 @@ fn encode(pcm: &[f32], settings: OpusSettings) -> Result<Encoded, String> {
     best.ok_or_else(|| "no runs".to_owned())
 }
 
+/// The radio as the hub sends it: `pcm` encoded once with the default settings.
+fn hub_frames(pcm: &[f32]) -> Result<Vec<Frame>, String> {
+    let mut encoder = Encoder::new(OpusSettings::default())?;
+    let mut frames = Vec::with_capacity(pcm.len() / (FRAME_SAMPLES * 2) + 1);
+    encoder.push(pcm, |frame| {
+        frames.push(frame);
+        true
+    });
+    Ok(frames)
+}
+
+/// One guild while an effect plays, as songbird does it each 20 ms: decode the radio's
+/// and the effect's Opus frame, mix (radio ducked), encode. The effect loops over
+/// `effect` for as long as the radio lasts. Returns the best run's time.
+fn mix(radio: &[Frame], effect: &[Frame]) -> Result<Duration, String> {
+    let mut best: Option<Duration> = None;
+    let len = FRAME_SAMPLES * 2;
+    for _ in 0..RUNS {
+        let err = |e: songbird::driver::opus::Error| format!("opus: {e}");
+        let mut radio_dec = OpusDecoder::new(SAMPLE_RATE, Channels::Stereo).map_err(err)?;
+        let mut effect_dec = OpusDecoder::new(SAMPLE_RATE, Channels::Stereo).map_err(err)?;
+        let mut encoder = Encoder::new(OpusSettings::default())?;
+        let (mut a, mut b) = (vec![0f32; len], vec![0f32; len]);
+        let started = Instant::now();
+        for (i, frame) in radio.iter().enumerate() {
+            let na = radio_dec.decode_float(frame, &mut a, false).map_err(err)?;
+            let nb = effect_dec
+                .decode_float(&effect[i % effect.len()], &mut b, false)
+                .map_err(err)?;
+            for (x, y) in a.iter_mut().zip(&b).take(na.min(nb) * 2) {
+                *x = *x * DUCK + *y;
+            }
+            encoder.push(&a, |_| true);
+        }
+        let run = started.elapsed();
+        if best.is_none_or(|b| run < b) {
+            best = Some(run);
+        }
+    }
+    best.ok_or_else(|| "no runs".to_owned())
+}
+
+/// Section (c) of the report.
+fn effect_section(out: &mut String, pcm: &[f32]) {
+    let _ = writeln!(
+        out,
+        "\n(c) /efect: one guild while a sound effect plays (decode radio + decode effect + mix + encode, default Opus settings)"
+    );
+    let radio = match hub_frames(pcm) {
+        Ok(f) if !f.is_empty() => f,
+        Ok(_) => {
+            let _ = writeln!(out, "    no frames to mix");
+            return;
+        }
+        Err(e) => {
+            let _ = writeln!(out, "    {e}");
+            return;
+        }
+    };
+    let dir = std::env::var("EFFECTS_DIR").unwrap_or_else(|_| DEFAULT_EFFECTS_DIR.to_owned());
+    let effects = Effects::load(Path::new(&dir));
+    let (effect, source): (Vec<Frame>, String) = match effects.list().first() {
+        Some(e) => (e.frames().to_vec(), format!("effect {:?}", e.id)),
+        // No effects folder here: the radio itself, half a stream apart, stands in.
+        None => (
+            radio[radio.len() / 2..]
+                .iter()
+                .chain(&radio[..radio.len() / 2])
+                .cloned()
+                .collect(),
+            "radio audio as a stand-in (no effects folder)".to_owned(),
+        ),
+    };
+    match mix(&radio, &effect) {
+        Ok(time) => {
+            let secs = radio.len() as f64 * FRAME_SAMPLES as f64 / f64::from(SAMPLE_RATE);
+            let ms = ms_per_sec(time, secs);
+            let _ = writeln!(out, "    mixed with {source}");
+            let _ = writeln!(
+                out,
+                "    {ms:8.3} ms/s = {:5.2}% of one core, for that guild only and only while the effect plays",
+                ms / 10.0
+            );
+            let _ = writeln!(
+                out,
+                "    (passthrough, the normal case, costs no decode or encode at all)"
+            );
+        }
+        Err(e) => {
+            let _ = writeln!(out, "    {e}");
+        }
+    }
+}
+
 /// Milliseconds of CPU per second of audio.
 fn ms_per_sec(time: Duration, audio_secs: f64) -> f64 {
     if audio_secs > 0.0 {
@@ -269,6 +370,8 @@ fn report(secs: u64) -> String {
             after / 10.0
         );
     }
+
+    effect_section(&mut out, &pcm);
     out
 }
 
@@ -294,5 +397,18 @@ mod tests {
         assert_eq!(e.frames, 50);
         assert!(e.bytes > 50 * 20);
         assert!((ms_per_sec(Duration::from_millis(30), 2.0) - 15.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn effect_mix_runs_over_real_frames() {
+        let pcm = synthetic(1);
+        let radio = hub_frames(&pcm).unwrap();
+        assert_eq!(radio.len(), 50);
+        let effects = Effects::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("effects"));
+        let effect = effects.list()[0].frames();
+        assert!(mix(&radio, effect).unwrap() > Duration::ZERO);
+        let mut out = String::new();
+        effect_section(&mut out, &pcm);
+        assert!(out.contains("ms/s"), "{out}");
     }
 }
