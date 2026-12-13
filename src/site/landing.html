@@ -30,19 +30,42 @@
 
 <main>
 <header class="hero">
-<img class="logo" src="/logo.jpg" width="640" height="640" alt="Logo DaVinci FM: literele DFM din aur, încrustate cu diamante și pietre prețioase, cu un lanț gros de aur">
+<div class="sign">
+<p class="neon">Deschis non-stop</p>
+<img class="logo" id="logo" src="/logo.jpg" width="640" height="640" alt="Logo DaVinci FM: literele DFM din aur, încrustate cu diamante și pietre prețioase, cu un lanț gros de aur">
 <h1><span class="metal">DaVinci FM</span></h1>
-<p class="line">Manele non-stop, direct pe Discord. Fără reclame, fără pauze, fără invidie.</p>
+<p class="line"><button class="tagline" id="tagline" type="button">Manele non-stop, direct pe Discord. Fără reclame, fără pauze, fără invidie.</button></p>
+<p class="night" id="night" hidden>Localul e deschis și la ora asta. Respect, insomniacule.</p>
+</div>
+<div class="door">
+<span class="post post-l" aria-hidden="true"></span>
 <a class="cta" href="{{INVITE}}">Adaugă pe server</a>
+<span class="post post-r" aria-hidden="true"></span>
+</div>
+<p class="door-note">Intrarea e liberă. Garderoba la fel.</p>
 </header>
 
 <section class="onair" aria-labelledby="onair-h">
-<div class="onair-bar"><span class="live"><i></i>Live</span><h2 id="onair-h">Acum la radio</h2></div>
+<div class="console">
+<div class="console-top">
+<button class="live" id="live" type="button"><i></i>Live</button>
+<h2 id="onair-h">Acum la radio</h2>
+</div>
+<div class="console-body">
+<div class="eq" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span></div>
+<div class="screen">
 <p class="song" id="song" aria-live="polite">Manele non-stop · LIVE</p>
 <p class="crowd" id="crowd" hidden></p>
+</div>
+<div class="knobs" aria-hidden="true"><span class="knob k-max"><i></i>Volum</span><span class="knob k-min"><i></i>Invidie</span></div>
+</div>
+<div class="dial" aria-hidden="true"><span>88</span><span>92</span><span>96</span><span>100</span><span>104</span><span>108</span><i class="needle"></i></div>
+</div>
 </section>
 {{DEDICATIONS}}
+<div class="salon">
 <section class="menu" aria-labelledby="menu-h">
+<div class="card">
 <h2 id="menu-h"><span class="metal">Meniu VIP</span></h2>
 <p class="menu-sub">Se comandă cu slash, direct pe chat.</p>
 <dl>
@@ -54,11 +77,13 @@
 <div><dt><code>/efect</code></dt><dd>Avioanele americane la comandă. Muzica se dă mai încet, ca să audă toată masa.</dd></div>
 <div><dt><code>/ajutor</code></dt><dd>Pentru cumnatul venit prima oară.</dd></div>
 </dl>
-<p class="bill">Nota de plată: 0 lei. Bacșișul se dă în respect.</p>
+<p class="bill" id="bill-line"><button class="bill-btn" id="bill" type="button">Nota de plată: 0 lei</button>. Bacșișul se dă în respect.</p>
+</div>
 </section>
 
 <section class="rules" aria-labelledby="rules-h">
-<h2 id="rules-h"><span class="metal">Reguli de intrare</span></h2>
+<div class="plaque">
+<h2 id="rules-h">Reguli de intrare</h2>
 <ol>
 <li><span>Adaugi botul pe server. Butonul de aur de mai sus, nu altul.</span></li>
 <li><span>Intri pe un canal de voce. Cu gașca, că singur nu e chef.</span></li>
@@ -68,8 +93,10 @@
 <li><span>Te-ai rătăcit prin meniu? <code>/ajutor</code> și vine ospătarul.</span></li>
 <li><span>Când pleacă toată lumea, pleacă și el. E băiat educat.</span></li>
 </ol>
-<p>Conducerea localului</p>
+<p class="signed">Conducerea localului</p>
+</div>
 </section>
+</div>
 </main>
 <script>
 (function(){
@@ -82,7 +109,7 @@ if(m<1)return "chiar acum";if(m<60)return m===1?"acum un minut":"acum "+nr(m,"mi
 if(h<24)return h===1?"acum o oră":"acum "+nr(h,"oră","ore");return d===1?"acum o zi":"acum "+nr(d,"zi","zile")}
 var song=document.getElementById("song"),crowd=document.getElementById("crowd"),mic=document.getElementById("mic"),caiet=document.getElementById("caiet"),last=null;
 /* "La microfon" only for the one the server marks live (sent under 2 minutes ago, never one
-   kept from before a restart); the others go in the notebook below. */
+   kept from before a restart); the others go in the waiter's notebook next to it. */
 function mese(list){
 if(!Array.isArray(list))return;
 var d=list[0],on=!!d&&d.live===true,key=on?d.at+"|"+d.table+"|"+d.from+"|"+d.to:(list.length?"liber":"gol");
@@ -93,7 +120,7 @@ var bar=el("div","mic-bar");var tag=el("span","mic-tag");tag.appendChild(el("i")
 bar.appendChild(tag);bar.appendChild(el("span","mic-masa","Masa "+d.table));box.appendChild(bar);
 var p=el("p","mic-text");p.appendChild(el("span","mic-who","De la Masa "+d.table+", de la "+d.from+" pentru "+d.to+": "));p.appendChild(document.createTextNode(d.line));
 box.appendChild(p);mic.replaceChildren(box)}
-else mic.replaceChildren(el("p","mic-empty",list.length?"Acum nu se citește nicio dedicație. Mai jos, ce s-a cerut la mese.":"Nicio dedicație încă. Lăutarul își acordă vioara."));
+else mic.replaceChildren(el("p","mic-empty",list.length?"Acum nu se citește nicio dedicație. În carnetul ospătarului, ce s-a cerut la mese.":"Nicio dedicație încă. Lăutarul își acordă vioara."));
 last=key}
 caiet.replaceChildren();
 var rest=list.slice(on?1:0,10);
@@ -112,51 +139,62 @@ tick();setInterval(tick,20000)})();
 /* Cars in the background: an E60, an E39 or a Golf 4 drives past often (the first one
    2-6 s after load, then every 9-25 s, rarely a skip), never the same car twice in a row.
    All three photos face left: a right-to-left pass shows them as they are, left-to-right mirrors
-   them (.ltr). Click a car: lei fly and the godson tips the godfather.
-   ?car=now (or ?e60=now) forces a pass at once, for checking. */
+   them (.ltr). Click a car: lei fly and the godson tips the godfather. About one pass in 40
+   the car is gold, and the godfather empties his pockets.
+   ?car=now (or ?e60=now) forces a pass at once, for checking. window.dfmCar("e60"|"e39"|"golf")
+   sends that car at once (the easter eggs use it); false when the layer is off. */
 (function(){
-var car=document.querySelector(".car");if(!car||!car.animate)return;
+var car=document.querySelector(".car"),road=document.querySelector(".car-road");if(!car||!car.animate)return;
 if(matchMedia("(prefers-reduced-motion: reduce)").matches)return;
 var img=car.querySelector("img"),eye=car.querySelector(".car-eye");
 /* size: share of the E60's width; eye: headlight position in the photo, in % */
-var CARS=[{src:"/e60.png",size:1,eye:[11.6,42.5]},{src:"/e39.png",size:.97,eye:[11,47]},{src:"/golf4.png?v=2",size:.72,eye:[4.5,52]}];
-var busy=false,last=-1;
-function pick(){var i;do{i=Math.floor(Math.random()*CARS.length)}while(i===last&&CARS.length>1);last=i;return CARS[i]}
-function pass(){
+var CARS=[{name:"e60",src:"/e60.png",size:1,eye:[11.6,42.5]},{name:"e39",src:"/e39.png",size:.97,eye:[11,47]},{name:"golf",src:"/golf4.png?v=2",size:.72,eye:[4.5,52]}];
+var busy=false,last=-1,run=null,gold=false;
+function pick(name){var i;
+if(name){for(i=0;i<CARS.length;i++)if(CARS[i].name===name){last=i;return CARS[i]}}
+do{i=Math.floor(Math.random()*CARS.length)}while(i===last&&CARS.length>1);last=i;return CARS[i]}
+function pass(name){
 if(busy||document.hidden)return;busy=true;
 if(!leuReady){leuReady=true;(new Image()).src="/leu.jpg"}
-var c=pick();img.src=c.src;eye.style.left=c.eye[0]+"%";eye.style.top=c.eye[1]+"%";
+var c=pick(name);img.src=c.src;eye.style.left=c.eye[0]+"%";eye.style.top=c.eye[1]+"%";
 car.style.setProperty("--size",c.size);
+gold=Math.random()<1/40;car.classList.toggle("gold",gold);
 function go(){
 var ltr=Math.random()<.5,w=car.offsetWidth||400,vw=innerWidth,ms=4000+Math.random()*3000;
 car.classList.toggle("ltr",ltr);
 var from=ltr?-w:vw,to=ltr?vw:-w;
 car.style.visibility="visible";
-var a=car.animate([{transform:"translateX("+from+"px)"},{transform:"translateX("+to+"px)"}],{duration:ms,easing:"linear"});
-a.onfinish=a.oncancel=function(){car.style.visibility="hidden";busy=false}}
+var a=run=car.animate([{transform:"translateX("+from+"px)"},{transform:"translateX("+to+"px)"}],{duration:ms,easing:"linear"});
+a.onfinish=a.oncancel=function(){if(run!==a)return;car.style.visibility="hidden";busy=false;run=null}}
 if(img.complete&&img.naturalWidth)go();else{img.onload=function(){img.onload=null;go()};img.onerror=function(){busy=false}}}
 function later(){setTimeout(function(){if(Math.random()<.9)pass();later()},9000+Math.random()*16000)}
 if(/[?&](car|e60)=now\b/.test(location.search))setTimeout(pass,300);
 else setTimeout(pass,2000+Math.random()*4000);
 later();
+window.dfmCar=function(name){
+if(getComputedStyle(road).display==="none")return false;
+if(run){var r=run;run=null;r.cancel();car.style.visibility="hidden"}busy=false;pass(name);return true};
 
 /* Click on the car: a fistful of lei and the line every wedding knows. */
 var lastTip=0,leuReady=false;
 function tip(x,y){
 var now=Date.now();if(now-lastTip<700)return;lastTip=now;
-for(var i=0;i<26;i++){
+var big=gold,n=big?130:26;
+for(var i=0;i<n;i++){
 var b=document.createElement("img");b.src="/leu.jpg";b.alt="";b.className="leu";
 b.style.left=x+"px";b.style.top=y+"px";document.body.appendChild(b);
-var ang=-Math.PI/2+(Math.random()-.5)*2.2,sp=180+Math.random()*320,dx=Math.cos(ang)*sp,dy=Math.sin(ang)*sp,
-fall=innerHeight-y+120,rot=(Math.random()-.5)*1080,t=1600+Math.random()*1200;
+var ang=-Math.PI/2+(Math.random()-.5)*2.2,sp=180+Math.random()*(big?520:320),dx=Math.cos(ang)*sp,dy=Math.sin(ang)*sp,
+fall=innerHeight-y+120,rot=(Math.random()-.5)*1080,t=1600+Math.random()*(big?2000:1200);
 var a=b.animate([{transform:"translate(-50%,-50%) rotate(0)",opacity:1},
 {transform:"translate(calc(-50% + "+dx+"px),calc(-50% + "+dy+"px)) rotate("+rot/2+"deg)",opacity:1,offset:.35},
 {transform:"translate(calc(-50% + "+dx*1.4+"px),calc(-50% + "+fall+"px)) rotate("+rot+"deg)",opacity:.9}],
 {duration:t,easing:"cubic-bezier(.2,.6,.4,1)"});
 a.onfinish=(function(el){return function(){el.remove()}})(b)}
-var s=document.createElement("div");s.className="nasu";s.textContent="Finu' pentru nașu'!";
+var s=document.createElement("div");s.className="nasu";s.textContent=big?"Nașu' a dat tot!":"Finu' pentru nașu'!";
 s.style.left=Math.min(Math.max(x,140),innerWidth-140)+"px";s.style.top=Math.max(y-40,60)+"px";
-document.body.appendChild(s);setTimeout(function(){s.remove()},2200)}
+document.body.appendChild(s);setTimeout(function(){s.remove()},2200);
+document.dispatchEvent(new CustomEvent("dfm:tip",{detail:{gold:big}}))}
 car.addEventListener("click",function(e){tip(e.clientX,e.clientY)});
 })();
 </script>
+<script src="{{EGGS_SRC}}" defer></script>

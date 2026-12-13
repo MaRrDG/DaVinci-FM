@@ -1,10 +1,18 @@
+/* The venue at night: black walls, gold foil, burgundy velvet, one pink neon sign. */
 :root{
-  --black:#060505;
-  --cream:#f4ead2;
-  --muted:#c3b38c;
-  --gold:#e9c25a;
-  --gold-hi:#fff3c4;
+  --black:#050304;
+  --velvet:#2a0911;
+  --velvet-hi:#4a1020;
+  --cream:#f3e9d2;
+  --muted:#c2b28d;
+  --gold:#e3b553;
+  --gold-hi:#fff1c2;
+  --gold-lo:#8f5f10;
+  --neon:#ff3d9a;
+  --led:#ffb347;
   --red:#e0162b;
+  --display:"Cinzel","Trajan Pro",Georgia,serif;
+  --hand:"Caveat","Segoe Print","Bradley Hand",cursive;
   --metal:linear-gradient(180deg,#fff7cf 0%,#f6d978 18%,#d9a531 38%,#8f5f10 50%,#e8bf52 62%,#fbe7a1 78%,#b17b17 100%);
   --metal-x:linear-gradient(90deg,#6e470b,#d9a531 18%,#fbe7a1 34%,#b17b17 52%,#f6d978 70%,#8f5f10 88%,#d9a531);
 }
@@ -15,14 +23,12 @@ body{
   font:400 1.0625rem/1.6 "Manrope",system-ui,sans-serif;color:var(--cream);
   background-color:var(--black);
   background-image:
-    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='220' height='220'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 1 0 0 0 0 .9 0 0 0 0 .6 0 0 0 .08 0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E"),
-    radial-gradient(ellipse 120% 55% at -10% 35%,transparent 49.7%,rgba(232,200,130,.13) 50%,transparent 50.35%),
-    radial-gradient(ellipse 90% 70% at 115% 20%,transparent 49.75%,rgba(255,255,255,.08) 50%,transparent 50.3%),
-    radial-gradient(ellipse 140% 45% at 60% 120%,transparent 49.7%,rgba(232,200,130,.11) 50%,transparent 50.4%),
-    radial-gradient(ellipse 70% 120% at 30% -40%,transparent 49.8%,rgba(255,255,255,.06) 50%,transparent 50.25%),
-    radial-gradient(ellipse at 50% 0%,rgba(233,194,90,.08) 0,transparent 60%),
-    linear-gradient(180deg,#0a0908,#030303);
-  background-size:220px 220px,100% 100%,100% 100%,100% 100%,100% 100%,100% 100%,100% 100%;
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='220' height='220'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 1 0 0 0 0 .9 0 0 0 0 .6 0 0 0 .07 0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E"),
+    radial-gradient(ellipse 70% 40% at 50% 0%,rgba(255,61,154,.10),transparent 70%),
+    radial-gradient(ellipse 60% 50% at 50% 8%,rgba(227,181,83,.10),transparent 70%),
+    repeating-linear-gradient(90deg,rgba(255,255,255,.012) 0 2px,transparent 2px 96px),
+    linear-gradient(180deg,#0b0507,#050304 40%,#070304);
+  background-size:220px 220px,100% 100%,100% 100%,auto,100% 100%;
   background-attachment:fixed;
 }
 a{color:var(--gold)}
@@ -32,10 +38,17 @@ a:hover{color:var(--gold-hi)}
   background:var(--metal);-webkit-background-clip:text;background-clip:text;color:transparent;
   filter:drop-shadow(0 2px 0 #2b1b03);
 }
-.site-foot{margin-top:4.5rem;padding:1.75rem 1.25rem 2.5rem;text-align:center;color:var(--muted);font-size:.95rem;
-  border-top:1px solid rgba(233,194,90,.35)}
-.site-foot nav{display:flex;flex-wrap:wrap;justify-content:center;gap:.4rem 1.5rem;margin-bottom:.8rem}
+
+/* The way out: a lit exit sign over the door, then the small print. */
+.site-foot{margin-top:5rem;padding:2.5rem 1.25rem 2.75rem;text-align:center;color:var(--muted);font-size:.95rem;
+  background:linear-gradient(180deg,transparent,rgba(42,9,17,.45));border-top:1px solid rgba(227,181,83,.28)}
+.exit{display:inline-flex;align-items:center;gap:.55rem;margin:0 0 1.6rem!important;padding:.35rem .9rem .35rem .7rem;
+  background:#0d8a46;color:#f4fff7;border:2px solid #9ff0c3;border-radius:3px;
+  font:800 .95rem/1 "Manrope",system-ui,sans-serif;letter-spacing:.04em;
+  box-shadow:0 0 0 3px #04170c,0 0 26px rgba(40,220,120,.35)}
+.exit::before{content:"";width:0;height:0;border-style:solid;border-width:.38rem .55rem .38rem 0;border-color:transparent #f4fff7 transparent transparent}
+.site-foot nav{display:flex;flex-wrap:wrap;justify-content:center;gap:.4rem 1.6rem;margin-bottom:.9rem}
 .site-foot a{font-weight:700;text-decoration:none}
 .site-foot a:hover{text-decoration:underline}
 .site-foot p{margin:.2rem 0}
-.made{margin-top:.8rem!important;font-family:"Bungee",Impact,sans-serif;font-size:.85rem;letter-spacing:.02em;color:var(--gold)}
+.made{margin-top:.9rem!important;font:600 1.45rem/1.1 var(--hand);color:var(--gold)}

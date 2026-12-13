@@ -1,4 +1,4 @@
-//! Tiny HTTP server: landing page, terms, privacy, logo and health.
+//! Tiny HTTP server: landing page, terms, privacy, logo, easter eggs and health.
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -112,11 +112,29 @@ const DOC_HTML: &str = include_str!("site/doc.html");
 const BASE_CSS: &str = include_str!("site/base.css");
 const LANDING_CSS: &str = include_str!("site/landing.css");
 const DOC_CSS: &str = include_str!("site/doc.css");
+const EGGS_JS: &str = include_str!("site/eggs.js");
+const EGGS_CSS: &str = include_str!("site/eggs.css");
+/// 404 body: the doc page frame with a lost guest's note; loads the eggs (it is egg 13).
+const NOT_FOUND_HTML: &str =
+    "<div class=\"lost\" data-egg404><p class=\"neon-404\" aria-hidden=\"true\">404</p>\
+<h1>Masa asta nu există.</h1><p>Ospătarul te duce înapoi.</p>\
+<a class=\"back\" href=\"/\">Înapoi la masă</a></div>\
+<script src=\"{{EGGS_SRC}}\" defer></script>";
 const LOGO_JPG: &[u8] = include_bytes!("../assets/logo.jpg");
 const E60_PNG: &[u8] = include_bytes!("../assets/e60.png");
 const E39_PNG: &[u8] = include_bytes!("../assets/e39.png");
 const GOLF4_PNG: &[u8] = include_bytes!("../assets/golf4.png");
 const LEU_JPG: &[u8] = include_bytes!("../assets/leu.jpg");
+
+/// `/eggs.js` with a content hash, so a new build is fetched at once and the file can be
+/// cached for good.
+fn eggs_src() -> String {
+    // FNV-1a, 64 bit: stable across builds and platforms, unlike std's hasher.
+    let hash = EGGS_JS.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("/eggs.js?v={:010x}", hash >> 24)
+}
 
 /// Fill `{{KEY}}` placeholders in one pass (inserted values are never re-scanned).
 fn fill(template: &str, vars: &[(&str, &str)]) -> String {
@@ -190,12 +208,14 @@ fn page(site: &Site, spec: &PageSpec<'_>) -> String {
     } else {
         ("", "Apare în statusul botului.")
     };
+    let eggs = eggs_src();
     let body = fill(
         spec.body,
         &[
             ("INVITE", &invite),
             ("DEDICATIONS", dedications),
             ("WHERE_SHOWN", where_shown),
+            ("EGGS_SRC", &eggs),
         ],
     );
     let foot = fill(
@@ -234,8 +254,9 @@ const DESCRIPTION: &str =
 
 impl Pages {
     fn render(site: &Site) -> Self {
-        let landing_css = format!("{BASE_CSS}{LANDING_CSS}");
+        let landing_css = format!("{BASE_CSS}{LANDING_CSS}{EGGS_CSS}");
         let doc_css = format!("{BASE_CSS}{DOC_CSS}");
+        let lost_css = format!("{BASE_CSS}{DOC_CSS}{EGGS_CSS}");
         let doc = |title: &str, path: &str, md: &str| {
             let content = render_markdown(md, Some(&site.contact));
             let body = fill(DOC_HTML, &[("CONTENT", &content)]);
@@ -271,17 +292,11 @@ impl Pages {
                 site,
                 &PageSpec {
                     lang: "ro",
-                    title: "DaVinci FM · 404",
+                    title: "DaVinci FM · Masa asta nu există",
                     description: DESCRIPTION,
                     path: "/",
-                    css: &doc_css,
-                    body: &fill(
-                        DOC_HTML,
-                        &[(
-                            "CONTENT",
-                            "<h1>404</h1><p>Pagina asta nu există, barosane. <a href=\"/\">Înapoi în club</a></p>",
-                        )],
-                    ),
+                    css: &lost_css,
+                    body: &fill(DOC_HTML, &[("CONTENT", NOT_FOUND_HTML)]),
                     contact: false,
                 },
             ),
@@ -467,6 +482,11 @@ async fn leu() -> Response {
     picture("image/jpeg", LEU_JPG)
 }
 
+/// The easter eggs' script; the pages ask for it by content hash ([`eggs_src`]).
+async fn eggs() -> Response {
+    picture("text/javascript; charset=utf-8", EGGS_JS.as_bytes())
+}
+
 pub fn router(
     stats: Arc<Stats>,
     now: Arc<NowCache>,
@@ -491,6 +511,7 @@ pub fn router(
         .route("/e39.png", get(e39))
         .route("/golf4.png", get(golf4))
         .route("/leu.jpg", get(leu))
+        .route("/eggs.js", get(eggs))
         .route("/api/now", get(api_now))
         .route("/api/stats", get(api_stats))
         .route("/api/dedications", get(api_dedications))
@@ -943,6 +964,155 @@ mod tests {
             get(&web_only, "/api/dedications").await,
             serde_json::json!([])
         );
+    }
+
+    /// Every file the site is built from, by name.
+    const SITE_FILES: &[(&str, &str)] = &[
+        ("head.html", HEAD_HTML),
+        ("foot.html", FOOT_HTML),
+        ("landing.html", LANDING_HTML),
+        ("mese.html", MESE_HTML),
+        ("doc.html", DOC_HTML),
+        ("base.css", BASE_CSS),
+        ("landing.css", LANDING_CSS),
+        ("doc.css", DOC_CSS),
+        ("eggs.js", EGGS_JS),
+        ("eggs.css", EGGS_CSS),
+        ("404", NOT_FOUND_HTML),
+    ];
+
+    #[test]
+    fn site_files_have_no_emoji_and_no_station() {
+        for (name, text) in SITE_FILES {
+            let bad = text.chars().find(|c| {
+                ('\u{1F000}'..='\u{1FAFF}').contains(c)
+                    || ('\u{2600}'..='\u{27BF}').contains(c)
+                    || ('\u{2B00}'..='\u{2BFF}').contains(c)
+                    || *c == '\u{FE0F}'
+            });
+            assert_eq!(bad, None, "emoji in {name}");
+            assert!(
+                !text.to_lowercase().contains("tequila"),
+                "station in {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn menu_lists_the_seven_public_commands_and_no_switches() {
+        let index = Pages::render(&Site::new("https://x.example", None)).index;
+        let start = index.find("id=\"menu-h\"").expect("menu heading");
+        let menu = &index[start..start + index[start..].find("</dl>").unwrap()];
+        let cmds: Vec<&str> = menu
+            .split("<code>")
+            .skip(1)
+            .map(|s| &s[..s.find("</code>").unwrap()])
+            .collect();
+        assert_eq!(
+            cmds,
+            [
+                "/radio",
+                "/stop",
+                "/acum",
+                "/volum",
+                "/dedicatie",
+                "/efect",
+                "/ajutor"
+            ]
+        );
+        assert!(!index.contains("stare"), "admin switches on the site");
+        // The secret menu says it is not real, and borrows no real command.
+        assert!(EGGS_JS.contains("nu sunt comenzi adevărate"));
+        for cmd in cmds {
+            assert!(!EGGS_JS.contains(&format!("\"{cmd}\"")), "{cmd} in eggs");
+        }
+    }
+
+    #[test]
+    fn eggs_are_numbered_and_counted_right() {
+        let total: usize = EGGS_JS
+            .split("TOTAL=")
+            .nth(1)
+            .and_then(|s| s.split(',').next())
+            .and_then(|s| s.parse().ok())
+            .expect("TOTAL");
+        assert_eq!(total, 15);
+        for n in 1..=total {
+            assert_eq!(
+                EGGS_JS.matches(&format!("found({n})")).count(),
+                1,
+                "egg {n} found once"
+            );
+        }
+        assert!(!EGGS_JS.contains(&format!("found({})", total + 1)));
+        // Text only, never markup; nothing reaches the clipboard or blocks a copy.
+        for bad in [
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+            "clipboardData",
+            "preventDefault",
+            "eval(",
+        ] {
+            assert!(!EGGS_JS.contains(bad), "{bad} in eggs.js");
+        }
+        assert!(EGGS_JS.contains("prefers-reduced-motion"));
+        assert!(EGGS_CSS.contains("prefers-reduced-motion"));
+        // The page loads the script by its content hash.
+        let pages = Pages::render(&Site::new("https://x.example", None));
+        let src = format!("<script src=\"{}\" defer></script>", eggs_src());
+        assert!(pages.index.contains(&src) && pages.not_found.contains(&src));
+        assert!(!pages.terms.contains("eggs.js") && !pages.privacy.contains("eggs.js"));
+        assert_eq!(eggs_src().len(), "/eggs.js?v=".len() + 10);
+    }
+
+    #[tokio::test]
+    async fn unknown_paths_get_the_404_page_and_routes_still_answer() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let app = router(
+            Arc::new(Stats::default()),
+            test_now(),
+            &Site::new("http://localhost", None),
+            None,
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let get = |path: &str| reqwest::get(format!("http://{addr}{path}"));
+        for path in ["/nu-exista", "/masa/99", "/logo.png", "/eggs"] {
+            let r = get(path).await.unwrap();
+            assert_eq!(r.status(), 404, "{path}");
+            let body = r.text().await.unwrap();
+            assert!(body.contains("<h1>Masa asta nu există.</h1>"), "{path}");
+            assert!(body.contains("Ospătarul te duce înapoi."));
+            assert!(body.contains("href=\"/\"") && body.contains("data-egg404"));
+            assert!(body.contains("Făcut cu valoare în România"));
+        }
+        for path in [
+            "/",
+            "/terms",
+            "/privacy",
+            "/logo.jpg",
+            "/e60.png",
+            "/e39.png",
+        ] {
+            assert_eq!(get(path).await.unwrap().status(), 200, "{path}");
+        }
+        for path in ["/golf4.png", "/leu.jpg", "/api/stats", "/api/dedications"] {
+            assert_eq!(get(path).await.unwrap().status(), 200, "{path}");
+        }
+        assert_eq!(get("/health").await.unwrap().status(), 503, "not ready yet");
+        let r = get(&eggs_src()).await.unwrap();
+        assert_eq!(r.status(), 200);
+        let head = r.headers();
+        assert_eq!(head[header::CONTENT_TYPE], "text/javascript; charset=utf-8");
+        assert!(head[header::CACHE_CONTROL]
+            .to_str()
+            .unwrap()
+            .contains("immutable"));
+        assert_eq!(r.text().await.unwrap(), EGGS_JS);
     }
 
     /// Dev preview of the site: `PREVIEW_SECS=120 cargo test preview_site -- --ignored`,

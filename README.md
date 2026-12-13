@@ -24,6 +24,8 @@ Invite: <https://discord.com/oauth2/authorize?client_id=1581330677645705361&scop
 | <https://davinci-fm.mario-theodor.ro/api/stats> | `{"servers":N,"playing":M,"listeners":L}`: servers the bot is in, servers playing, non-bot members in the bot's voice channels (from the gateway cache). Cached 5 s. All `null` in `WEB_ONLY` mode, and the page hides the line |
 | <https://davinci-fm.mario-theodor.ro/api/dedications> | `[{"table":7,"from":"Mario","to":"Sorinel","line":"...","at":1765570000,"live":true}]`, the last 10 user dedications, newest first, kept across restarts (see [Dedication history](#dedication-history)). `live` is true only for one sent in this run less than 2 minutes ago: the page shows that one as "La microfon", the others in the list below it. Cached 5 s. `[]` when switched off or in `WEB_ONLY` mode |
 | <https://davinci-fm.mario-theodor.ro/logo.jpg> | Logo (`assets/logo.jpg`, also favicon and og:image), cached for a year |
+| `/eggs.js?v=<hash>` | The landing page's easter eggs (`src/site/eggs.js`, 15 of them, numbered in its header; progress in `localStorage`). Asked for by content hash, cached for a year |
+| any other path | The 404 page ("Masa asta nu există."), status 404 |
 
 The bot serves these itself on `HTTP_BIND` (container port 8080, published on the host as `127.0.0.1:3015`), behind nginx/Cloudflare. `CONTACT_PLACEHOLDER` in the docs is replaced with the `CONTACT` env var. Page templates and CSS live in `src/site/` and are compiled into the binary; preview them locally with `PREVIEW_SECS=120 cargo test preview_site -- --ignored` and open <http://127.0.0.1:18080/>.
 
