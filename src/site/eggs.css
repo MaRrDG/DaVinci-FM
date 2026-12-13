@@ -57,6 +57,13 @@
 .bon .bon-note{margin:.6rem 0 0;text-align:center;font-family:"Bricolage Grotesque",system-ui,sans-serif;font-weight:800;font-size:1.05rem;color:#7d1430}
 .bon button{display:block;margin:.8rem auto 0;padding:.35rem .9rem;border:1px solid #262019;border-radius:999px;background:transparent;
   color:#262019;font:inherit;font-weight:700;cursor:pointer}
+.bon button:disabled{opacity:.35;cursor:default}
+.bon .bon-stamp{position:absolute;left:50%;top:42%;margin:0;padding:.15rem .8rem;border:4px double #c0182c;border-radius:6px;
+  color:#c0182c;font:900 2.1rem/1 "Bricolage Grotesque",system-ui,sans-serif;letter-spacing:.08em;text-transform:uppercase;
+  mix-blend-mode:multiply;opacity:.88;pointer-events:none;transform:translate(-50%,-50%) rotate(-14deg);animation:stamp .32s cubic-bezier(.2,1.6,.4,1) both}
+@keyframes stamp{from{opacity:0;transform:translate(-50%,-50%) rotate(-14deg) scale(2.6)}to{opacity:.88;transform:translate(-50%,-50%) rotate(-14deg) scale(1)}}
+.bon.torn{animation:tear .65s cubic-bezier(.5,0,.8,.4) forwards}
+@keyframes tear{from{transform:none;opacity:1}to{transform:translateY(-38px) rotate(-7deg);opacity:0}}
 
 /* 9. The secret menu, under the real one */
 .secret{margin-top:1.5rem;padding:1.25rem 1.25rem .75rem;border:1px dashed rgba(232,184,79,.45);border-radius:14px;background:rgba(232,184,79,.04)}
@@ -79,7 +86,7 @@
 @media (prefers-reduced-motion:reduce){
   .nunta .spot,.confeti{display:none}
   .politie{animation:none;box-shadow:inset 20px 0 30px -10px rgba(255,20,40,.7),inset -20px 0 30px -10px rgba(30,80,255,.7)}
-  .bon,.art.spin,.toast,.ospatar{animation:none}
+  .bon,.bon .bon-stamp,.bon.torn,.art.spin,.toast,.ospatar{animation:none}
 }
 @media (max-width:640px){.secret dl div{grid-template-columns:1fr;gap:.1rem}}
 

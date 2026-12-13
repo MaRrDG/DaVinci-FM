@@ -133,7 +133,15 @@ bon.appendChild(ul);
 var tot=el("p","total");tot.appendChild(el("span",null,"Total"));tot.appendChild(el("span",null,"0 lei"));bon.appendChild(tot);
 bon.appendChild(el("p","bon-note","Bacșișul se dă în respect"));
 var paid=el("button",null,"Am plătit");paid.type="button";
-paid.addEventListener("click",function(){bon.remove();bon=null;bill.setAttribute("aria-expanded","false");bill.focus()});
+/* Paying: a red ACHITAT stamp slams on the bill, the waiter thanks you, the bill is torn off */
+paid.addEventListener("click",function(){
+var b=bon;if(!b||b.classList.contains("paid"))return;
+paid.disabled=true;b.classList.add("paid");
+b.appendChild(el("p","bon-stamp","Achitat"));
+var thanks=["Mulțumim, șefu'! Restul de 0 lei îl păstrați.","Sărut mâna! Vă mai așteptăm la masa asta.","Ospătarul se înclină. Plecați cu respect, veniți cu prieteni."];
+toast(thanks[Math.floor(Math.random()*thanks.length)],null,4200);
+setTimeout(function(){b.classList.add("torn");
+setTimeout(function(){if(bon===b){b.remove();bon=null;bill.setAttribute("aria-expanded","false");bill.focus()}},650)},1500)});
 bon.appendChild(paid);
 var line=$("bill-line");line.parentNode.insertBefore(bon,line.nextSibling);bill.setAttribute("aria-expanded","true");found(8)});
 
