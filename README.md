@@ -38,6 +38,8 @@ The bot serves these itself on `HTTP_BIND` (container port 8080, published on th
 | `/dedicatie pentru:<member> mesaj:<text>` | Puts a dedication in the server's Live message for about 2 minutes. `mesaj` is one free field with autocomplete: typing suggests the matching house lines (accent-insensitive, up to 25; a random handful before anything is typed); pick one or send your own words (up to 80 characters). See [Dedications](#dedications). |
 | `/dedicatie` (no options) | Shows the dedication being read out on this server right now (only to the caller). |
 | `/dedicatie stare:<on|off>` | Admins (Manage Server) and owners: turns dedications on or off for the server. Default on. |
+| `/efect sunet:<sound>` | Plays a short sound effect over the radio for everyone in the voice channel; the radio is turned down while it plays. See [Sound effects](#sound-effects). |
+| `/efect stare:<on|off>` | Admins (Manage Server) and owners: turns sound effects on or off for the server. Default on. |
 | `/ajutor` | The commands as the "Meniu VIP" and links to the site, terms and privacy (only to you). |
 
 Language: Romanian only. Command names and descriptions are registered in Romanian with no localizations, so every Discord client shows the same names; replies, `/ajutor`, the Live message, the status and the lines the bot posts when it leaves are Romanian whatever the user's or the server's locale. All texts live in `src/i18n.rs`.
@@ -61,7 +63,7 @@ Behavior:
 
 ### State and restarts
 
-The bot keeps a small JSON file (`STATE_FILE`, default `/data/state.json`, written atomically: temp file, fsync, rename) with, per server: the voice and text channel of the running session, the volume and whether dedications are off. In Docker it lives on the named volume `davinci-data` mounted at `/data`, which the image creates writable for the bot's user (uid 10001).
+The bot keeps a small JSON file (`STATE_FILE`, default `/data/state.json`, written atomically: temp file, fsync, rename) with, per server: the voice and text channel of the running session, the volume, and whether dedications and sound effects are off. In Docker it lives on the named volume `davinci-data` mounted at `/data`, which the image creates writable for the bot's user (uid 10001).
 
 - On a graceful shutdown (SIGTERM, `docker compose up -d --build`) the bot leaves voice and deletes its Live messages but keeps the sessions in the file. On the next start, as each server's data arrives from the gateway, it rejoins the saved voice channel if at least one non-bot member is still there, and posts a fresh Live message. Otherwise (channel empty or deleted, no permission to join, server not back within 2 minutes) the saved session is dropped.
 - `/stop`, auto-leave, being kicked or a stream failure end the session and remove it from the file; the volume stays. Removing the bot from a server deletes its whole entry.
@@ -92,6 +94,17 @@ Accepted dedications are stored in SQLite (`DB_PATH`, default `davinci.db` next 
 - If the database cannot be opened (no `/data` volume, permissions), the bot logs a warning and keeps dedications in memory only, as before. It never fails to start because of it.
 - Deletion on request (privacy policy, section 7): there is no in-bot command for a hard delete; on the VPS, `sqlite3 /var/lib/docker/volumes/davinci-fm_davinci-data/_data/davinci.db "DELETE FROM dedications WHERE from_user_id = <id> OR to_user_id = <id>;"` (needs `sqlite3` on the host; check the volume path with `docker volume inspect davinci-fm_davinci-data`; WAL lets it run while the bot is up).
 
+### Sound effects
+
+`/efect sunet:<sound>` plays a short clip (at most 15 s) over the radio in that server only. The radio keeps playing underneath, turned down to 35% of the server's `/volum` level while the clip plays (the clip itself plays at the server's level), and goes back up when it ends, fails or is stopped.
+
+- The caller must be in the bot's voice channel while the radio plays (same check and wording style as `/dedicatie`). One effect at a time per server: a second `/efect` while one plays is refused, not queued and not replacing it.
+- Cooldowns: per server `EFFECT_COOLDOWN_SECS` (30) after an effect ends, per user `EFFECT_USER_COOLDOWN_SECS` (60) from the start of their last one (in any server). `OWNER_IDS` skip both cooldowns, not the other checks. Refusals tell the caller how many seconds are left. Cooldowns are kept in memory only.
+- The success line ("Masa N a cerut: «...»", N being the server's table number as on the website) is a public reply; refusals are only shown to the caller. No mentions are ever pinged. Logged at info level as `effect playing` with the server id, the effect id and whether it was an owner; never any user text.
+- `/efect stare:on|off`: admins (Manage Server) and owners switch effects for the server, saved in `STATE_FILE`. Turning them off stops an effect that is playing. `EFFECTS=0` switches the command off everywhere.
+- The clips: `effects/effects.txt` lists `id | file | label`, one per line; the files are Ogg Opus, 48 kHz, mono or stereo, 20 ms frames, normalised to about -16 LUFS (the header of `effects.txt` has the ffmpeg line). To add one, drop the file in `effects/`, add its line, rebuild the image (the folder is copied to `/usr/local/share/davinci-fm/effects`) and restart: no code changes. They are read once at startup into memory (about 1.1 MB for the 8 shipped clips); a bad line or file is logged and skipped, a missing folder means no effects, never a failed start. Labels must be 1 to 100 characters, without emoji or the station's name (checked at load and by the tests). Up to 25 clips the option is a fixed choice list; past that it switches to autocomplete.
+- How it plays: the clip is a second songbird track on the server's call, fed by the same non-blocking Opus feed as the radio (`hub::opus_input`), so nothing touches the shared hub or any other server. Songbird forwards the hub's frames untouched only while exactly one track plays at volume 1.0; with the clip on top it decodes both tracks, mixes them and encodes the result with its own encoder (bitrate `DFM_OPUS_BITRATE`, complexity `DFM_OPUS_COMPLEXITY`), and goes back to passthrough on the first 20 ms after the clip ends with the radio back at 100%. CPU: see [Scaling notes](#scaling-notes).
+
 ## Configuration
 
 See [`.env.example`](.env.example).
@@ -109,6 +122,10 @@ See [`.env.example`](.env.example).
 | `WEB_ONLY` | unset | `1` serves only the website (no token, no Discord connection). |
 | `DB_PATH` | `davinci.db` next to `STATE_FILE` | SQLite dedication history (see [Dedication history](#dedication-history)). |
 | `DEDICATION_RETENTION_DAYS` | `90` | Stored dedications older than this are deleted (at startup and daily). 1 or more. |
+| `EFFECTS` | `1` | `0` turns `/efect` off everywhere (it answers that effects are off; the clips are not loaded). |
+| `EFFECTS_DIR` | `effects` (image: `/usr/local/share/davinci-fm/effects`) | Folder with `effects.txt` and the clips (see [Sound effects](#sound-effects)). |
+| `EFFECT_COOLDOWN_SECS` | `30` | Per server: seconds after an effect ends before the next one (0 to 86400). |
+| `EFFECT_USER_COOLDOWN_SECS` | `60` | Per user: seconds between two effects of the same person, counted from the start (0 to 86400). |
 | `DEV_GUILD_ID` | unset | Extra instant command registration on this guild. |
 | `OWNER_IDS` | empty | Comma-separated Discord user ids of the bot owners (see [Dedications](#dedications)). Entries that are not ids are logged at startup and ignored. |
 | `OWNER_GUILD_ID` | unset | Guild where the owners' `/sterge-dedicatie` is registered (guild command only). Unset: not registered. |
@@ -174,6 +191,7 @@ libopus is built from source by `libopus_sys` and needs **cmake**. On Windows wi
 - **Fan-out**: each subscriber has its own bounded queue (150 frames, 3 s). The hub never waits for a subscriber: a full queue marks that subscriber as overflowed and it jumps to the live position; the others are not affected. A new subscriber starts from live audio with about 1 s of cushion (50 frames), not from the start of the station's connect burst. The audio queued for a server is at most 150 shared frames of about 240 bytes (roughly 40 kB of references into buffers all servers share).
 - **Lifetime**: the hub connects when the first server subscribes and disconnects about 10 s after the last one leaves. Mirror failover, backoff and giving up live in the hub.
 - **No per-server encode**: songbird forwards the hub's Opus frames untouched (its passthrough path) while a server's volume is 100%. At any other volume songbird decodes, scales and re-encodes that server's audio itself, which costs about one Opus decode and one encode per such server.
+- **Sound effects** (`/efect`): while a clip plays, that server alone leaves passthrough: songbird decodes the radio and the clip, mixes them and encodes the result. `--bench-audio` section (c) measures exactly that (two Opus decodes, the mix, one encode at the default settings): about 33 to 35 ms/s on the development PC, on a busy run where one encode alone measured about 22 ms/s, so roughly one and a half encodes, 3.5% of one core, per server playing an effect and only for the clip's length (at most 15 s). Worst case, 40 servers each playing a 15 s clip as soon as the 30 s cooldown allows (mixing a third of the time): about half a core on that PC. In practice effects are rare; while one lasts, its server costs what a server at a volume other than 100% costs, plus about 10 ms/s for the second decode and the mix.
 - **Measured cost** (`davinci-fm --bench-audio [seconds]`, no token needed; figures are ms of CPU per second of audio on the development PC, release build): MP3 decode + resample about 2 ms/s; one Opus encode at 96 kbps about 15 ms/s at complexity 10, about 12 at 7, about 9 to 10 at 5 or 6; at songbird's former 128 kbps default about 16. Before the hub, 40 servers paid decode + encode 40 times (about 740 ms/s, three quarters of a core); now it is paid once (about 17 ms/s).
 - **Opus settings**: `DFM_OPUS_BITRATE` (default 96000; the source is 128 kbps MP3, and 96 kbps Opus stereo is above the point where music is generally considered transparent) and `DFM_OPUS_COMPLEXITY` (default 10, the libopus default and best quality). The encoder runs once for the whole bot, so lowering the complexity saves at most a few ms/s there; it only pays off when many servers use a volume other than 100%, because the same value is given to songbird's own encoder. 6 or 7 is then a reasonable choice: lower values make the encoder skip part of its analysis, which costs some quality on dense music.
 - The tokio runtime has 2 worker threads; nothing polls in a busy loop (per-server housekeeping ticks every 15 s, the song lookup is shared and cached 15 s, website numbers are cached 5 s).
