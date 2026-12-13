@@ -1,5 +1,5 @@
-//! Tiny HTTP server: landing page, terms, privacy, logo, easter eggs, health and the
-//! web player's stream (`/live`).
+//! Tiny HTTP server: landing page, terms, privacy, logo, the site's stylesheet and scripts,
+//! health and the web player's stream (`/live`).
 
 use std::convert::Infallible;
 use std::io::{Read, Write};
@@ -124,16 +124,21 @@ const FOOT_HTML: &str = include_str!("site/foot.html");
 const LANDING_HTML: &str = include_str!("site/landing.html");
 const MESE_HTML: &str = include_str!("site/mese.html");
 const DOC_HTML: &str = include_str!("site/doc.html");
-const BASE_CSS: &str = include_str!("site/base.css");
-const LANDING_CSS: &str = include_str!("site/landing.css");
-const DOC_CSS: &str = include_str!("site/doc.css");
+/// The whole site's stylesheet, one cached file for every page (`/site.css`).
+const SITE_CSS: &str = concat!(
+    include_str!("site/base.css"),
+    include_str!("site/landing.css"),
+    include_str!("site/doc.css"),
+    include_str!("site/eggs.css"),
+);
+/// The landing page's script: player, live data, dedications, cars (`/site.js`).
+const SITE_JS: &str = include_str!("site/site.js");
 const EGGS_JS: &str = include_str!("site/eggs.js");
-const EGGS_CSS: &str = include_str!("site/eggs.css");
 /// 404 body: the doc page frame with a lost guest's note; loads the eggs (it is egg 13).
 const NOT_FOUND_HTML: &str =
-    "<div class=\"lost\" data-egg404><p class=\"neon-404\" aria-hidden=\"true\">404</p>\
+    "<div class=\"lost\" data-egg404><p class=\"big-404\" aria-hidden=\"true\">404</p>\
 <h1>Masa asta nu există.</h1><p>Ospătarul te duce înapoi.</p>\
-<a class=\"back\" href=\"/\">Înapoi la masă</a></div>\
+<a class=\"pill pill-lg back\" href=\"/\">Înapoi la masă</a></div>\
 <script src=\"{{EGGS_SRC}}\" defer></script>";
 const LOGO_JPG: &[u8] = include_bytes!("../assets/logo.jpg");
 const E60_PNG: &[u8] = include_bytes!("../assets/e60.png");
@@ -141,14 +146,25 @@ const E39_PNG: &[u8] = include_bytes!("../assets/e39.png");
 const GOLF4_PNG: &[u8] = include_bytes!("../assets/golf4.png");
 const LEU_JPG: &[u8] = include_bytes!("../assets/leu.jpg");
 
-/// `/eggs.js` with a content hash, so a new build is fetched at once and the file can be
-/// cached for good.
-fn eggs_src() -> String {
+/// `path?v=<content hash>`: a new build is fetched at once and the file can be cached for good.
+fn hashed(path: &str, text: &str) -> String {
     // FNV-1a, 64 bit: stable across builds and platforms, unlike std's hasher.
-    let hash = EGGS_JS.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+    let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
         (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
     });
-    format!("/eggs.js?v={:010x}", hash >> 24)
+    format!("{path}?v={:010x}", hash >> 24)
+}
+
+fn eggs_src() -> String {
+    hashed("/eggs.js", EGGS_JS)
+}
+
+fn css_href() -> String {
+    hashed("/site.css", SITE_CSS)
+}
+
+fn js_src() -> String {
+    hashed("/site.js", SITE_JS)
 }
 
 /// Fill `{{KEY}}` placeholders in one pass (inserted values are never re-scanned).
@@ -186,7 +202,6 @@ struct PageSpec<'a> {
     title: &'a str,
     description: &'a str,
     path: &'a str,
-    css: &'a str,
     body: &'a str,
     /// Show the contact line in the footer (legal pages only, never the landing page).
     contact: bool,
@@ -197,7 +212,7 @@ fn page(site: &Site, spec: &PageSpec<'_>) -> String {
     let site_url = escape_html(&site.url);
     let contact = if spec.contact {
         format!(
-            "<p>{}</p>
+            "<p class=\"contact\">{}</p>
 ",
             escape_html(&site.contact)
         )
@@ -212,25 +227,30 @@ fn page(site: &Site, spec: &PageSpec<'_>) -> String {
             ("DESCRIPTION", &escape_html(spec.description)),
             ("SITE_URL", &site_url),
             ("PATH", spec.path),
-            ("CSS", spec.css),
+            ("CSS_HREF", &css_href()),
         ],
     );
-    let (dedications, where_shown) = if site.dedications {
+    let (dedications, where_shown, nav_mese) = if site.dedications {
         (
             MESE_HTML,
             "Apare în statusul botului și aici, la Dedicații de la mese.",
+            "<a href=\"#mese-h\">Dedicații</a>\n",
         )
     } else {
-        ("", "Apare în statusul botului.")
+        ("", "Apare în statusul botului.", "")
     };
-    let eggs = eggs_src();
+    let audio_src = if site.player { " src=\"/live\"" } else { "" };
+    let (eggs, js) = (eggs_src(), js_src());
     let body = fill(
         spec.body,
         &[
             ("INVITE", &invite),
             ("DEDICATIONS", dedications),
             ("WHERE_SHOWN", where_shown),
+            ("NAV_MESE", nav_mese),
+            ("AUDIO_SRC", audio_src),
             ("EGGS_SRC", &eggs),
+            ("JS_SRC", &js),
         ],
     );
     let foot = fill(
@@ -247,6 +267,8 @@ pub struct Site {
     pub contact: String,
     /// Show the "Dedicații de la mese" section on the landing page.
     pub dedications: bool,
+    /// The web player is on (`/live` exists): the landing page's play button uses it.
+    pub player: bool,
 }
 
 impl Site {
@@ -255,11 +277,17 @@ impl Site {
             url: site_url.trim_end_matches('/').to_owned(),
             contact: contact.unwrap_or(DEFAULT_CONTACT).to_owned(),
             dedications: true,
+            player: true,
         }
     }
 
     pub fn dedications(mut self, show: bool) -> Self {
         self.dedications = show;
+        self
+    }
+
+    pub fn player(mut self, on: bool) -> Self {
+        self.player = on;
         self
     }
 }
@@ -269,9 +297,6 @@ const DESCRIPTION: &str =
 
 impl Pages {
     fn render(site: &Site) -> Self {
-        let landing_css = format!("{BASE_CSS}{LANDING_CSS}{EGGS_CSS}");
-        let doc_css = format!("{BASE_CSS}{DOC_CSS}");
-        let lost_css = format!("{BASE_CSS}{DOC_CSS}{EGGS_CSS}");
         let doc = |title: &str, path: &str, md: &str| {
             let content = render_markdown(md, Some(&site.contact));
             let body = fill(DOC_HTML, &[("CONTENT", &content)]);
@@ -282,7 +307,6 @@ impl Pages {
                     title,
                     description: DESCRIPTION,
                     path,
-                    css: &doc_css,
                     body: &body,
                     contact: true,
                 },
@@ -296,7 +320,6 @@ impl Pages {
                     title: "DaVinci FM · Manele non-stop pe Discord",
                     description: DESCRIPTION,
                     path: "/",
-                    css: &landing_css,
                     body: LANDING_HTML,
                     contact: false,
                 },
@@ -310,7 +333,6 @@ impl Pages {
                     title: "DaVinci FM · Masa asta nu există",
                     description: DESCRIPTION,
                     path: "/",
-                    css: &lost_css,
                     body: &fill(DOC_HTML, &[("CONTENT", NOT_FOUND_HTML)]),
                     contact: false,
                 },
@@ -574,6 +596,16 @@ async fn eggs() -> Response {
     picture("text/javascript; charset=utf-8", EGGS_JS.as_bytes())
 }
 
+/// The site's stylesheet, asked for by content hash ([`css_href`]).
+async fn site_css() -> Response {
+    picture("text/css; charset=utf-8", SITE_CSS.as_bytes())
+}
+
+/// The landing page's script, asked for by content hash ([`js_src`]).
+async fn site_js() -> Response {
+    picture("text/javascript; charset=utf-8", SITE_JS.as_bytes())
+}
+
 pub fn router(
     stats: Arc<Stats>,
     now: Arc<NowCache>,
@@ -608,6 +640,8 @@ pub fn router(
         .route("/golf4.png", get(golf4))
         .route("/leu.jpg", get(leu))
         .route("/eggs.js", get(eggs))
+        .route("/site.css", get(site_css))
+        .route("/site.js", get(site_js))
         .route("/api/now", get(api_now))
         .route("/api/stats", get(api_stats))
         .route("/api/dedications", get(api_dedications))
@@ -625,7 +659,9 @@ pub async fn serve(
 ) {
     // The dedications section needs a bot in this process and both switches on.
     let show = live.is_some() && config.dedications.enabled && config.dedications.site;
-    let site = Site::new(&config.site_url, config.contact.as_deref()).dedications(show);
+    let site = Site::new(&config.site_url, config.contact.as_deref())
+        .dedications(show)
+        .player(radio.is_some());
     let app = router(stats, now, &site, live, radio);
     let listener = match tokio::net::TcpListener::bind(&config.http_bind).await {
         Ok(l) => l,
@@ -685,6 +721,11 @@ mod tests {
     use crate::dedication::{self, Board, Dedication, Switches};
     use crate::i18n;
 
+    const BASE_CSS: &str = include_str!("site/base.css");
+    const LANDING_CSS: &str = include_str!("site/landing.css");
+    const DOC_CSS: &str = include_str!("site/doc.css");
+    const EGGS_CSS: &str = include_str!("site/eggs.css");
+
     fn test_now() -> Arc<NowCache> {
         Arc::new(NowCache::new(reqwest::Client::new()))
     }
@@ -732,7 +773,14 @@ mod tests {
             assert!(p.contains("rel=\"icon\" type=\"image/jpeg\" href=\"/logo.jpg\""));
             assert!(p.contains("href=\"/terms\"") && p.contains("href=\"/privacy\""));
             assert!(p.contains("Făcut cu valoare în România"));
+            // One cached stylesheet, asked for by content hash; no inline styles.
+            let css = format!("<link rel=\"stylesheet\" href=\"{}\">", css_href());
+            assert!(p.contains(&css) && !p.contains("<style>"));
         }
+        assert_eq!(
+            SITE_CSS,
+            format!("{BASE_CSS}{LANDING_CSS}{DOC_CSS}{EGGS_CSS}")
+        );
         // The contact is shown on the legal pages only.
         for p in [&pages.terms, &pages.privacy] {
             assert!(p.contains("ops@example.com"));
@@ -762,7 +810,8 @@ mod tests {
         assert!(pages.privacy.contains("Privacy Policy"));
         assert!(pages.index.contains(&escape_html(INVITE_URL)));
         assert!(pages.index.contains("Adaugă pe server"));
-        assert!(pages.index.contains("prefers-reduced-motion"));
+        assert!(SITE_CSS.contains("prefers-reduced-motion"));
+        assert!(SITE_JS.contains("prefers-reduced-motion"));
         for cmd in [
             "/radio",
             "/stop",
@@ -994,26 +1043,56 @@ mod tests {
         assert!(
             shown.index.contains("id=\"mese\"") && shown.index.contains("Dedicații de la mese")
         );
-        assert!(shown
-            .index
-            .contains("Nicio dedicație încă. Lăutarul își acordă vioara."));
+        assert!(shown.index.contains("Nicio dedicație încă."));
+        assert!(shown.index.contains("Lăutarul își acordă vioara."));
+        assert!(shown.index.contains("href=\"#mese-h\""));
+        assert!(shown.index.contains("aici, la Dedicații de la mese."));
         let hidden = Pages::render(&Site::new("https://x.example", None).dedications(false));
         assert!(!hidden.index.contains("id=\"mese\"") && !hidden.index.contains("de la mese"));
+        assert!(!hidden.index.contains("#mese-h") && !hidden.index.contains("id=\"mic\""));
+        assert!(hidden.index.contains("Apare în statusul botului. Trece"));
         assert!(!hidden.index.contains("{{"));
     }
 
     #[test]
     fn page_script_inserts_text_never_markup() {
-        let page = Pages::render(&Site::new("https://x.example", None)).index;
-        let script = page.split("<script>").nth(1).unwrap();
-        assert!(!script.contains("innerHTML") && !script.contains("insertAdjacentHTML"));
-        assert!(script.contains("textContent") && script.contains("createTextNode"));
-        assert!(script.contains("/api/stats") && script.contains("/api/dedications"));
-        assert_eq!(
-            script.matches("setInterval").count(),
-            1,
-            "one timer for all polls"
-        );
+        let pages = Pages::render(&Site::new("https://x.example", None));
+        // No inline script on any page: the landing page loads /site.js by content hash.
+        for p in [&pages.index, &pages.terms, &pages.privacy, &pages.not_found] {
+            assert!(!p.contains("<script>"));
+        }
+        let src = format!("<script src=\"{}\" defer></script>", js_src());
+        assert!(pages.index.contains(&src));
+        assert!(!pages.terms.contains("site.js") && !pages.not_found.contains("site.js"));
+        for bad in [
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+            "eval(",
+        ] {
+            assert!(!SITE_JS.contains(bad), "{bad} in site.js");
+        }
+        assert!(SITE_JS.contains("textContent") && SITE_JS.contains("createTextNode"));
+        for api in ["\"/api/now\"", "\"/api/stats\"", "\"/api/dedications\""] {
+            assert!(SITE_JS.contains(api), "{api}: same-origin");
+        }
+        // One timer for all polls; the other one is the microphone's countdown.
+        assert_eq!(SITE_JS.matches("setInterval(poll,20000)").count(), 1);
+        assert_eq!(SITE_JS.matches("setInterval(").count(), 2);
+        // The player keeps the cars' hooks the easter eggs use.
+        assert!(SITE_JS.contains("window.dfmCar") && SITE_JS.contains("\"dfm:tip\""));
+    }
+
+    #[test]
+    fn the_play_button_uses_live_only_with_the_player_on() {
+        let on = Pages::render(&Site::new("https://x.example", None)).index;
+        assert!(on.contains("<audio id=\"audio\" preload=\"none\" src=\"/live\"></audio>"));
+        let off = Pages::render(&Site::new("https://x.example", None).player(false)).index;
+        assert!(off.contains("<audio id=\"audio\" preload=\"none\"></audio>"));
+        assert!(!off.contains("/live") && !off.contains("{{"));
+        // Without a stream the page hides the player controls (site.js sets no-radio).
+        assert!(SITE_JS.contains("no-radio") && SITE_CSS.contains(".no-radio .play"));
     }
 
     #[tokio::test]
@@ -1075,6 +1154,7 @@ mod tests {
         ("landing.html", LANDING_HTML),
         ("mese.html", MESE_HTML),
         ("doc.html", DOC_HTML),
+        ("site.js", SITE_JS),
         ("base.css", BASE_CSS),
         ("landing.css", LANDING_CSS),
         ("doc.css", DOC_CSS),
@@ -1104,7 +1184,7 @@ mod tests {
     fn menu_lists_the_seven_public_commands_and_no_switches() {
         let index = Pages::render(&Site::new("https://x.example", None)).index;
         let start = index.find("id=\"menu-h\"").expect("menu heading");
-        let menu = &index[start..start + index[start..].find("</dl>").unwrap()];
+        let menu = &index[start..start + index[start..].find("</ol>").unwrap()];
         let cmds: Vec<&str> = menu
             .split("<code>")
             .skip(1)
@@ -1216,6 +1296,20 @@ mod tests {
             .unwrap()
             .contains("immutable"));
         assert_eq!(r.text().await.unwrap(), EGGS_JS);
+        for (src, kind, body) in [
+            (css_href(), "text/css; charset=utf-8", SITE_CSS),
+            (js_src(), "text/javascript; charset=utf-8", SITE_JS),
+        ] {
+            let r = get(&src).await.unwrap();
+            assert_eq!(r.status(), 200, "{src}");
+            assert_eq!(r.headers()[header::CONTENT_TYPE], kind);
+            assert!(r.headers()[header::CACHE_CONTROL]
+                .to_str()
+                .unwrap()
+                .contains("immutable"));
+            assert_eq!(r.text().await.unwrap(), body);
+        }
+        assert_eq!(css_href().len(), "/site.css?v=".len() + 10);
     }
 
     /// A station for the web player tests: the test MP3 frame, in real time, through

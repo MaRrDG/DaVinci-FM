@@ -1,48 +1,52 @@
 /* Easter eggs (src/site/eggs.js): toasts, the wedding, the police, the waiter, the receipt,
-   the secret menu and the godfather's badge. Nothing here takes clicks except the receipt. */
-/* Bottom right on wide screens, clear of the golden button; centred under it on phones. */
-.toasts{position:fixed;right:1rem;bottom:3.6rem;z-index:60;display:flex;flex-direction:column;align-items:flex-end;gap:.5rem;
+   the secret menu, the spinning record and the godfather's badge. Nothing here takes clicks
+   except the receipt. Everything floating sits above the mini-player when it is up. */
+.toasts{position:fixed;right:1rem;bottom:1rem;z-index:60;display:flex;flex-direction:column;align-items:flex-end;gap:.5rem;
   max-width:min(360px,calc(100vw - 2rem));pointer-events:none}
-@media (max-width:640px){.toasts{right:auto;left:50%;bottom:1rem;align-items:center;width:max-content;transform:translateX(-50%)}}
-.toast{margin:0;padding:.6rem 1rem;border-radius:10px;background:rgba(20,6,10,.95);color:var(--cream);font-weight:700;font-size:.95rem;
-  text-align:center;box-shadow:0 0 0 1px rgba(227,181,83,.55),0 10px 30px rgba(0,0,0,.6);animation:toast-in .3s ease-out both;transition:opacity .4s}
-.toast.egg{color:#2a1903;background:var(--metal-x);box-shadow:0 0 0 1px #fff3c4,0 10px 30px rgba(0,0,0,.6)}
+.bar-on .toasts{bottom:calc(var(--bar-h) + 1rem)}
+@media (max-width:640px){.toasts{right:auto;left:50%;align-items:center;width:max-content;transform:translateX(-50%)}}
+.toast{margin:0;padding:.65rem 1rem;border-radius:12px;background:var(--raised);color:var(--text);font-weight:650;font-size:.95rem;
+  border:1px solid var(--line);box-shadow:0 12px 30px rgba(0,0,0,.55);animation:toast-in .3s ease-out both;transition:opacity .4s}
+.toast.egg{background:var(--gold);color:#000;border-color:transparent;font-weight:750}
 .toast.out{opacity:0}
 @keyframes toast-in{from{opacity:0;transform:translateY(.6rem)}to{opacity:1;transform:none}}
 
-/* 1. Wedding mode: disco spots, gold confetti, a banner */
+/* 1. Wedding mode: soft spots in the rug's colours, gold confetti, a banner */
 .nunta{position:fixed;inset:0;z-index:55;pointer-events:none;overflow:hidden}
-.nunta .spot{position:absolute;width:70vmax;height:70vmax;border-radius:50%;mix-blend-mode:screen;opacity:.32;animation:spot 3s ease-in-out infinite alternate}
-.nunta .s1{left:-30vmax;top:-30vmax;background:radial-gradient(circle,#ff3d9a,transparent 60%)}
-.nunta .s2{right:-30vmax;top:-20vmax;background:radial-gradient(circle,#3d7bff,transparent 60%);animation-delay:-1s}
-.nunta .s3{left:20vw;bottom:-40vmax;background:radial-gradient(circle,#ffd36b,transparent 60%);animation-delay:-2s}
+.nunta .spot{position:absolute;width:70vmax;height:70vmax;border-radius:50%;mix-blend-mode:screen;opacity:.3;animation:spot 3s ease-in-out infinite alternate}
+.nunta .s1{left:-30vmax;top:-30vmax;background:radial-gradient(circle,#9c2a33,transparent 60%)}
+.nunta .s2{right:-30vmax;top:-20vmax;background:radial-gradient(circle,#2b4a8c,transparent 60%);animation-delay:-1s}
+.nunta .s3{left:20vw;bottom:-40vmax;background:radial-gradient(circle,#e8b84f,transparent 60%);animation-delay:-2s}
 @keyframes spot{to{transform:translate(18vw,12vh) scale(1.15)}}
-.confeti{position:absolute;top:-24px;width:9px;height:15px;border-radius:2px;background:var(--metal);
+.confeti{position:absolute;top:-24px;width:8px;height:14px;border-radius:2px;background:var(--gold);
   animation:confeti var(--t,3s) linear var(--d,0s) infinite}
+.confeti:nth-child(3n){background:var(--text)}
+.confeti:nth-child(5n){background:#c0353f}
 @keyframes confeti{to{transform:translate(var(--x,0),110vh) rotate(var(--r,720deg))}}
-.nunta-banner{position:fixed;left:50%;top:4.2rem;z-index:56;margin:0;padding:.7rem 1.3rem;transform:translateX(-50%);pointer-events:none;
-  width:max-content;max-width:calc(100vw - 2rem);text-align:center;border-radius:12px;background:rgba(20,6,10,.92);
-  font:700 clamp(1.5rem,4vw,2.3rem)/1.15 var(--hand);color:#ffe3f1;
-  text-shadow:0 0 6px var(--neon),0 0 18px var(--neon);box-shadow:0 0 0 2px var(--gold),0 0 40px rgba(255,61,154,.4)}
+.nunta-banner{position:fixed;left:50%;top:5rem;z-index:56;margin:0;padding:.7rem 1.4rem;transform:translateX(-50%);pointer-events:none;
+  width:max-content;max-width:calc(100vw - 2rem);text-align:center;border-radius:999px;background:var(--gold);color:#000;
+  font-weight:800;font-stretch:82%;letter-spacing:-.02em;font-size:clamp(1.3rem,3.4vw,2rem);line-height:1.15;
+  box-shadow:0 14px 40px rgba(0,0,0,.55)}
 
 /* 5. Police: red and blue on the screen edges, under two flashes a second */
 .politie{position:fixed;inset:0;z-index:55;pointer-events:none;animation:girofar .62s steps(1) infinite}
 @keyframes girofar{0%{box-shadow:inset 26px 0 40px -10px rgba(255,20,40,.85),inset -26px 0 40px -10px rgba(30,80,255,.25)}
   50%{box-shadow:inset 26px 0 40px -10px rgba(255,20,40,.25),inset -26px 0 40px -10px rgba(30,80,255,.85)}}
 
-/* 7. The waiter checks on you */
-.ospatar{position:fixed;left:1rem;bottom:1.2rem;z-index:58;max-width:min(320px,calc(100vw - 2rem));margin:0;padding:.8rem 1rem;
-  border-radius:14px 14px 14px 2px;background:var(--cream);color:#2a1903;font:700 1.35rem/1.2 var(--hand);
-  box-shadow:0 10px 30px rgba(0,0,0,.6);pointer-events:none;animation:toast-in .3s ease-out both}
+/* 7. The waiter checks on you: a chat bubble */
+.ospatar{position:fixed;left:1rem;bottom:1rem;z-index:58;max-width:min(320px,calc(100vw - 2rem));margin:0;padding:.75rem 1rem;
+  border-radius:16px 16px 16px 4px;background:var(--text);color:#000;font-weight:700;font-size:1.02rem;line-height:1.3;
+  box-shadow:0 12px 30px rgba(0,0,0,.55);pointer-events:none;animation:toast-in .3s ease-out both}
+.bar-on .ospatar{bottom:calc(var(--bar-h) + 1rem)}
 
-/* 8. The receipt prints out of the menu */
-.bon{position:relative;max-width:330px;margin:1.2rem auto 0;padding:1.2rem 1.2rem 1.6rem;color:#262019;background:#f6f1e4;
+/* 8. The receipt prints out under the bill */
+.bon{position:relative;max-width:330px;margin:1.4rem 0 0 .75rem;padding:1.2rem 1.2rem 1.6rem;color:#262019;background:#f4efe6;
   font:500 .86rem/1.55 ui-monospace,"Cascadia Mono",Consolas,monospace;text-align:left;
-  box-shadow:0 12px 24px rgba(0,0,0,.5);transform-origin:50% 0;animation:print 1.4s steps(14) both;
+  box-shadow:0 14px 30px rgba(0,0,0,.55);transform-origin:50% 0;animation:print 1.4s steps(14) both;
   -webkit-mask:conic-gradient(from -45deg at bottom,#0000,#000 1deg 89deg,#0000 90deg) 50%/14px 100%;
   mask:conic-gradient(from -45deg at bottom,#0000,#000 1deg 89deg,#0000 90deg) 50%/14px 100%}
 @keyframes print{from{clip-path:inset(0 0 100% 0)}to{clip-path:inset(0 0 0 0)}}
-.bon h3{margin:0;text-align:center;font:inherit;font-weight:800;font-size:.95rem}
+.bon h3{margin:0;text-align:center;font:inherit;font-weight:800;font-size:.95rem;color:inherit}
 .bon .bon-sub{margin:0 0 .7rem;text-align:center;color:#6b6252}
 .bon ul{margin:0;padding:.6rem 0;list-style:none;border-top:1px dashed #9a907c;border-bottom:1px dashed #9a907c}
 .bon li{display:flex;gap:.4rem}
@@ -50,30 +54,38 @@
 .bon li span:first-child{order:1}
 .bon li span:last-child{order:3;white-space:nowrap}
 .bon .total{display:flex;justify-content:space-between;margin:.6rem 0 0;font-weight:800;font-size:1rem}
-.bon .bon-note{margin:.6rem 0 0;text-align:center;font:700 1.3rem/1.2 var(--hand);color:#7d1430}
-.bon button{display:block;margin:.8rem auto 0;padding:.35rem .9rem;border:1px solid #262019;border-radius:4px;background:transparent;
+.bon .bon-note{margin:.6rem 0 0;text-align:center;font-family:"Bricolage Grotesque",system-ui,sans-serif;font-weight:800;font-size:1.05rem;color:#7d1430}
+.bon button{display:block;margin:.8rem auto 0;padding:.35rem .9rem;border:1px solid #262019;border-radius:999px;background:transparent;
   color:#262019;font:inherit;font-weight:700;cursor:pointer}
 
 /* 9. The secret menu, under the real one */
-.secret{margin-top:1.4rem;padding-top:1.1rem;border-top:3px double rgba(227,181,83,.6)}
-.secret h3{margin:0;text-align:center;font:900 1.4rem/1.2 var(--display);color:var(--gold)}
-.secret .secret-note{margin:.3rem 0 .9rem;text-align:center;color:var(--muted);font-size:.9rem;font-style:italic}
+.secret{margin-top:1.5rem;padding:1.25rem 1.25rem .75rem;border:1px dashed rgba(232,184,79,.45);border-radius:14px;background:rgba(232,184,79,.04)}
+.secret h3{margin:0;font-size:1.3rem;font-weight:800;font-stretch:84%;letter-spacing:-.02em;color:var(--gold)}
+.secret .secret-note{margin:.25rem 0 .8rem;color:var(--muted);font-size:.92rem}
+.secret dl{margin:0}
+.secret dl div{display:grid;grid-template-columns:minmax(7rem,12rem) 1fr;gap:1rem;padding:.55rem 0;border-top:1px solid var(--line)}
+.secret dt code{font-weight:750}
+.secret dd{margin:0;color:var(--muted)}
 
-/* 3. The logo line; 15. the godfather's badge */
-.nasul-badge{position:fixed;right:1rem;bottom:1.2rem;z-index:45;margin:0;padding:.45rem .9rem;border-radius:999px;pointer-events:none;
-  background:var(--metal-x);color:#2a1903;font:900 .85rem/1 var(--display);box-shadow:0 0 0 2px #2b1b03,0 8px 20px rgba(0,0,0,.55)}
+/* 3. Seven clicks on the logo: the record spins */
+.art.spin{animation:record 1.3s cubic-bezier(.3,.1,.2,1)}
+@keyframes record{to{transform:rotate(720deg)}}
+
+/* 15. The godfather's badge */
+.nasul-badge{position:fixed;right:1rem;bottom:1rem;z-index:45;margin:0;padding:.45rem .95rem;border-radius:999px;pointer-events:none;
+  background:var(--gold);color:#000;font-weight:800;font-size:.85rem;box-shadow:0 8px 20px rgba(0,0,0,.55)}
+.bar-on .nasul-badge{bottom:calc(var(--bar-h) + 1rem)}
 
 @media (prefers-reduced-motion:reduce){
   .nunta .spot,.confeti{display:none}
   .politie{animation:none;box-shadow:inset 20px 0 30px -10px rgba(255,20,40,.7),inset -20px 0 30px -10px rgba(30,80,255,.7)}
-  .bon{animation:none}
+  .bon,.art.spin,.toast,.ospatar{animation:none}
 }
+@media (max-width:640px){.secret dl div{grid-template-columns:1fr;gap:.1rem}}
 
 /* 13. The 404 page */
-.lost{text-align:center;padding:1rem 0 .5rem}
-.lost .neon-404{margin:0;font:700 clamp(4rem,16vw,7rem)/1 var(--hand);color:#ffe3f1;
-  text-shadow:0 0 2px #fff,0 0 10px var(--neon),0 0 26px var(--neon),0 0 52px rgba(255,61,154,.7)}
-.lost h1{margin-top:.6rem}
-.lost p{margin:.6rem auto 0;max-width:none}
-.lost .back{display:inline-block;margin-top:1.4rem;padding:.8rem 1.5rem;border-radius:10px;background:var(--metal);color:#2a1903;
-  font:900 1.05rem/1.1 var(--display);text-decoration:none;box-shadow:0 4px 0 #5c3a07,0 0 0 3px #1c1205}
+.lost{padding:clamp(2rem,8vw,5rem) 0 1rem}
+.lost .big-404{margin:0;font-size:clamp(6rem,22vw,11rem);line-height:.85;font-weight:800;font-stretch:76%;letter-spacing:-.04em;color:var(--gold)}
+.lost h1{margin:1.2rem 0 .4rem}
+.lost p{margin:0;color:var(--muted)}
+.lost .back{margin-top:1.8rem}

@@ -1,10 +1,39 @@
-<section class="mese" id="mese" aria-labelledby="mese-h">
-<h2 id="mese-h"><span class="metal">Dedicații de la mese</span></h2>
-<div class="mese-body">
-<div class="mic" id="mic" aria-live="polite">
-<p class="mic-empty">Nicio dedicație încă. Lăutarul își acordă vioara.</p>
+<section class="block" id="mese" aria-labelledby="mese-h">
+<div class="wrap">
+<div class="head">
+<h2 id="mese-h">Dedicații de la mese</h2>
+<p>Ce se citește acum la microfon și ce s-a cerut mai devreme.</p>
 </div>
-<ol class="caiet" id="caiet" aria-label="Dedicații mai vechi" hidden></ol>
 </div>
-<p class="mese-hint">Vrei și tu una? Intră pe voce lângă bot și scrie <code>/dedicatie</code>: alegi un mesaj din listă sau îl scrii tu. Se citește la microfon.</p>
+<div class="rug-wrap">
+<div class="rug">
+<span class="rug-fringe rug-fringe-a" aria-hidden="true"></span>
+<span class="rug-fringe rug-fringe-b" aria-hidden="true"></span>
+<div class="rug-guard"><div class="rug-border"><div class="rug-inner"><div class="rug-field">
+<div class="mese">
+<div class="mic is-off" id="mic">
+<div class="mic-bar">
+<span class="mic-tag"><span class="eq eq-sm" aria-hidden="true"><span></span><span></span><span></span><span></span></span>La microfon</span>
+<span class="mic-masa js-mic-masa">Liber</span>
+</div>
+<div class="mic-on js-mic-on" aria-live="polite" hidden>
+<p class="mic-pair"><span class="sr">De la </span><span class="chip js-mic-from"></span><span class="mic-arrow" aria-hidden="true">→</span><span class="sr"> pentru </span><span class="chip js-mic-to"></span></p>
+<blockquote class="mic-line"><p class="q-s">„<span class="js-mic-line"></span>”</p></blockquote>
+<div class="mic-time" aria-hidden="true"><div class="mic-track"><i class="js-mic-fill"></i></div><span class="js-mic-left"></span></div>
+</div>
+<div class="mic-off js-mic-off" aria-live="polite">
+<p class="mic-off-big js-mic-off-big">Nicio dedicație încă.</p>
+<p class="mic-off-sub js-mic-off-sub">Lăutarul își acordă vioara. Prima e a ta.</p>
+</div>
+<p class="mic-ask">Vrei și tu una? Scrie <code>/dedicatie</code> din canalul de voce.</p>
+</div>
+<div class="later">
+<h3>Mai devreme</h3>
+<ol class="queue" id="caiet" aria-label="Dedicații mai vechi"></ol>
+<p class="queue-empty" id="caiet-gol">Carnetul ospătarului e gol deocamdată.</p>
+</div>
+</div>
+</div></div></div></div>
+</div>
+</div>
 </section>

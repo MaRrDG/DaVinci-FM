@@ -3,12 +3,15 @@
    browser allows it. Every egg below calls found(n) once; TOTAL is how many there are.
     1 typing "manele": wedding mode         9 double click "Meniu VIP": the secret menu
     2 typing bmw/e60/e39/golf: that car     10 click "Live": not a tape
-    3 seven clicks on the logo              11 the night line, 00:00-05:00
+    3 seven clicks on the album art         11 the night line, 00:00-05:00
     4 the golden car, clicked               12 copying from the page
     5 ten car clicks: the police            13 the 404 page
     6 leaving the tab and coming back       14 nasul() in the console
     7 a minute idle: the waiter             15 every tagline, one by one
-    8 the bill: a receipt prints                                                       */
+    8 the bill: a receipt prints
+   The landing page's markup they hook into: #logo (album art), #tagline, #night, #live,
+   #bill and #bill-line, #menu-h, .station h1, .ticker-track ul; the cars come from site.js
+   (window.dfmCar, the "dfm:tip" event).                                               */
 (function(){
 "use strict";
 var TOTAL=15,KEY="dfm-oua",d=document,body=d.body;
@@ -40,9 +43,9 @@ if(have.length===TOTAL)crown();
 
 /* 14. For whoever opens the kitchen door */
 try{
-console.log("%cDaVinci FM","font:900 30px Cinzel,Georgia,serif;color:#e3b553;text-shadow:0 2px 0 #5c3a07");
+console.log("%cDaVinci FM","font:800 30px 'Bricolage Grotesque',system-ui,sans-serif;color:#e8b84f");
 console.log("%cTe uiți în bucătărie, șefu'? Aici se gătește în Rust, fără framework-uri și fără invidie.\nScrie nasul() și vezi ce-ți aduce ospătarul.",
-"font:600 13px Manrope,sans-serif;color:#f3e9d2;background:#2a0911;padding:6px 10px;border-left:3px solid #e3b553");
+"font:600 13px 'Bricolage Grotesque',system-ui,sans-serif;color:#f4efe6;background:#15120e;padding:6px 10px;border-left:3px solid #e8b84f");
 }catch(e){}
 window.nasul=function(){found(14);return "Respect, programatorule. Masa 1 e a ta, nota e pe casă."};
 
@@ -103,7 +106,7 @@ if(night&&h>=0&&h<5){night.hidden=false;found(11)}
 var live=$("live");
 if(live)live.addEventListener("click",function(){toast("Da, e live. Nu e casetă.");found(10)});
 
-/* 3. Seven clicks on the logo */
+/* 3. Seven clicks on the album art: the record spins */
 var logo=$("logo"),clicks=0,clickT=0,quip=null;
 if(logo)logo.addEventListener("click",function(){
 clearTimeout(clickT);clickT=setTimeout(function(){clicks=0},1500);
@@ -111,7 +114,7 @@ if(++clicks<7)return;clicks=0;
 if(!reduce){logo.classList.remove("spin");void logo.offsetWidth;logo.classList.add("spin")}
 if(quip)quip.remove();
 quip=el("p","quip","Nu mai trage de lanț, e de 3 kile");quip.setAttribute("role","status");
-var h1=d.querySelector(".sign h1");h1.parentNode.insertBefore(quip,h1.nextSibling);
+var h1=d.querySelector(".station h1");h1.parentNode.insertBefore(quip,h1.nextSibling);
 var q=quip;setTimeout(function(){q.remove();if(quip===q)quip=null},4000);found(3)});
 if(logo)logo.addEventListener("animationend",function(){logo.classList.remove("spin")});
 
