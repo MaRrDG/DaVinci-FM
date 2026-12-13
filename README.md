@@ -2,7 +2,7 @@
 
 Discord bot that streams live manele, non-stop (audio only), into a voice channel.
 
-- Rust: serenity 0.12 + songbird 0.6 (Discord DAVE end-to-end encrypted voice). One shared connection to a SHOUTcast MP3 stream (128 kbps), decoded with symphonia and encoded to Opus once for all servers (see [Scaling notes](#scaling-notes)). No ffmpeg, no yt-dlp.
+- Rust: serenity 0.12 + songbird 0.6 (Discord DAVE end-to-end encrypted voice). Ten manele stations (`stations.txt`, compiled in), chosen per server with `/radio cumetrie:` and on the website. One shared connection per station, only while somebody listens to it, decoded with symphonia and encoded to Opus once for all servers on that station (see [Stations](#stations) and [Scaling notes](#scaling-notes)). No ffmpeg, no yt-dlp.
 - Leaves on its own when the voice channel is empty. It keeps a single "Live" message per server, updates it and deletes it when leaving.
 - Romanian only: command names, replies, the Live message, the status and the leave lines, whatever language the user's Discord client or the server uses. Remembers playing servers and their volume across restarts.
 - Runs in Docker on contabo-vps (`/opt/davinci-fm`). The token lives only in `/opt/davinci-fm/.env` on the VPS.
@@ -20,8 +20,8 @@ Invite: <https://discord.com/oauth2/authorize?client_id=1581330677645705361&scop
 | <https://davinci-fm.mario-theodor.ro/terms> | Terms of Service (`docs/terms.md`) |
 | <https://davinci-fm.mario-theodor.ro/privacy> | Privacy Policy (`docs/privacy.md`) |
 | <https://davinci-fm.mario-theodor.ro/health> | `{"status":"ok","guilds":N,"playing":M,"version":"x.y.z"}`, 200 when the gateway is ready, 503 before |
-| <https://davinci-fm.mario-theodor.ro/api/now> | `{"song":"..."}` (or `null`), current song, cached 15 s server-side for all visitors; the landing page polls it every 20 s |
-| <https://davinci-fm.mario-theodor.ro/live> | The radio for the browser: one endless MP3 response (`audio/mpeg`, 128 kbps), for `<audio src="/live">`. 503 with a short Romanian line when `WEB_LISTENERS_MAX` browsers are already listening; the 404 page with `WEB_PLAYER=0`. See [Web player](#web-player) |
+| <https://davinci-fm.mario-theodor.ro/api/now> | `{"song":<default station's song or null>,"stations":{"<id>":"<song>" or null,...}}`: every station's song in one answer, from memory (the songs come in the streams' own metadata; a station nobody listens to is `null`). Never opens a connection to a station. Cached 5 s; the landing page polls it every 20 s, plus once 6 s after play or a station switch |
+| <https://davinci-fm.mario-theodor.ro/live/tequila> | `/live/<id>`: a station for the browser (`/live` alone is the default station, for older pages); an unknown id is the 404 page. One endless MP3 response (`audio/mpeg`, 128 kbps), for `<audio src="/live">`. 503 with a short Romanian line when `WEB_LISTENERS_MAX` browsers are already listening; the 404 page with `WEB_PLAYER=0`. See [Web player](#web-player) |
 | <https://davinci-fm.mario-theodor.ro/api/stats> | `{"servers":N,"playing":M,"listeners":L,"web_listeners":W}`: servers the bot is in, servers playing, non-bot members in the bot's voice channels (from the gateway cache), browsers on `/live`. Cached 5 s. `servers`, `playing` and `listeners` are `null` in `WEB_ONLY` mode, and the page hides the line; `web_listeners` is always a number (0 with the player off) |
 | <https://davinci-fm.mario-theodor.ro/api/dedications> | `[{"table":7,"from":"Mario","to":"Sorinel","line":"...","at":1765570000,"live":true}]`, the last 10 user dedications, newest first, kept across restarts (see [Dedication history](#dedication-history)). `live` is true only for one sent in this run less than 2 minutes ago: the page shows that one as "La microfon", the others in the list below it. Cached 5 s. `[]` when switched off or in `WEB_ONLY` mode |
 | <https://davinci-fm.mario-theodor.ro/logo.jpg> | Logo (`assets/logo.jpg`, also favicon and og:image), cached for a year |
@@ -36,9 +36,9 @@ The bot serves these itself on `HTTP_BIND` (container port 8080, published on th
 
 | Command | What it does |
 |---|---|
-| `/radio` | Joins your voice channel and plays the manele stream. If already playing in the server, moves to your channel. |
+| `/radio [cumetrie:<station>]` | Joins your voice channel and plays a station: the one chosen in `cumetrie` (a fixed list of the stations), else the server's last choice, else the default. If already playing in the server, moves to your channel; with another `cumetrie` it switches station without leaving the channel. The choice is remembered per server. |
 | `/stop` | Stops, leaves the voice channel and deletes the Live message. |
-| `/acum` | Shows the current song and the volume (only to you). |
+| `/acum` | Shows the station, its current song and the volume (only to you): "Acum la cumetria <station>: <song>". |
 | `/volum nivel:<1-150>` | Sets the volume for the server, at once, and remembers it. You must be in the bot's voice channel; with nothing playing it is stored for next time. |
 | `/dedicatie pentru:<member> mesaj:<text>` | Puts a dedication in the server's Live message for about 2 minutes. `mesaj` is one free field with autocomplete: typing suggests the matching house lines (accent-insensitive, up to 25; a random handful before anything is typed); pick one or send your own words (up to 80 characters). See [Dedications](#dedications). |
 | `/dedicatie` (no options) | Shows the dedication being read out on this server right now (only to the caller). |
@@ -61,7 +61,7 @@ Behavior:
 - Checks Connect + Speak permissions and the channel user limit before joining; stage channels are not supported yet.
 - Without Send Messages / Embed Links in the command channel it still plays, just without the now-playing message.
 - 3 s per-server cooldown on `/radio` and `/stop`. Optional global cap with `MAX_ACTIVE_GUILDS`.
-- Stream drops reconnect with backoff (2 s, 5 s, 10 s), rotating through the three Manele mirrors. This happens once, in the shared hub, for all servers. After 5 consecutive failures every playing server gets a "stream unavailable" Live message and the bot leaves. The counter resets after 60 s of good playback.
+- Stream drops reconnect with exponential backoff and jitter (2, 4, 8, 16 s, each ±25%, capped at 60 s), rotating through the station's mirrors. This happens once per station, in its hub, for all servers and browsers on it. After 5 consecutive failures every server playing that station gets a "stream unavailable" Live message and the bot leaves, and the station is not contacted again for 60 s, whoever asks. The counter resets after 60 s of good playback.
 - Leaves after `AUTO_LEAVE_SECS` (default 90) with no listeners, and after `MUTED_LEAVE_SECS` (default 120) of being server-muted by a moderator (unmuting in time cancels it). In both cases, and when a moderator disconnects it, it posts one line in the channel where `/radio` was used, if it may post there. Cleans up when removed from the server.
 - The Live message shows a rotating house "dedication" joke (a new one every 5 minutes), the song when the station publishes one, and users' dedications. Replies come from small pools of variants and do not repeat back to back in a server.
 - Presence: a rotating set of Romanian status lines, changed every 5 minutes (one gateway update per shard), never the same twice in a row. A user dedication takes over the status as soon as it may and holds it for 2 minutes; queued ones follow back to back, then the house lines come back and their 5-minute timer starts over. Never more than one status change a minute (`src/presence.rs`).
@@ -71,7 +71,7 @@ Behavior:
 The bot keeps a small JSON file (`STATE_FILE`, default `/data/state.json`, written atomically: temp file, fsync, rename) with, per server: the voice and text channel of the running session, the volume, and whether dedications and sound effects are off. In Docker it lives on the named volume `davinci-data` mounted at `/data`, which the image creates writable for the bot's user (uid 10001).
 
 - On a graceful shutdown (SIGTERM, `docker compose up -d --build`) the bot leaves voice and deletes its Live messages but keeps the sessions in the file. On the next start, as each server's data arrives from the gateway, it rejoins the saved voice channel if at least one non-bot member is still there, and posts a fresh Live message. Otherwise (channel empty or deleted, no permission to join, server not back within 2 minutes) the saved session is dropped.
-- `/stop`, auto-leave, being kicked or a stream failure end the session and remove it from the file; the volume stays. Removing the bot from a server deletes its whole entry.
+- `/stop`, auto-leave, being kicked or a stream failure end the session and remove it from the file; the volume and the chosen station (`station`, a `stations.txt` id) stay, so the next `/radio` and a restart play the same station. Files from before stations existed load as "no choice", i.e. the default station; an id no longer in `stations.txt` also falls back to the default. Removing the bot from a server deletes its whole entry.
 - If the file is missing it is created. If it is corrupt it is moved aside to `state.corrupt` and the bot starts empty. If it cannot be read or written (for example no `/data` volume), the bot logs a warning and keeps running without persistence. It never fails to start because of it.
 
 ### Dedications
@@ -110,15 +110,26 @@ Accepted dedications are stored in SQLite (`DB_PATH`, default `davinci.db` next 
 - The clips: `effects/effects.txt` lists `id | file | label`, one per line; the files are Ogg Opus, 48 kHz, mono or stereo, 20 ms frames, normalised to about -16 LUFS (the header of `effects.txt` has the ffmpeg line). To add one, drop the file in `effects/`, add its line, rebuild the image (the folder is copied to `/usr/local/share/davinci-fm/effects`) and restart: no code changes. They are read once at startup into memory (about 1.1 MB for the 8 shipped clips); a bad line or file is logged and skipped, a missing folder means no effects, never a failed start. Labels must be 1 to 100 characters, without emoji or the station's name (checked at load and by the tests). Up to 25 clips the option is a fixed choice list; past that it switches to autocomplete.
 - How it plays: the clip is a second songbird track on the server's call, fed by the same non-blocking Opus feed as the radio (`hub::opus_input`), so nothing touches the shared hub or any other server. Songbird forwards the hub's frames untouched only while exactly one track plays at volume 1.0; with the clip on top it decodes both tracks, mixes them and encodes the result with its own encoder (bitrate `DFM_OPUS_BITRATE`, complexity `DFM_OPUS_COMPLEXITY`), and goes back to passthrough on the first 20 ms after the clip ends with the radio back at 100%. CPU: see [Scaling notes](#scaling-notes).
 
+### Stations
+
+The stations live in `stations.txt` (`id | name | url[, mirror...]`, one per line, the first is the default unless `DEFAULT_STATION` names another), compiled into the binary and checked by the tests and again at startup (unique ids and names, HTTP(S) URLs, at most 25: Discord's limit on fixed choices). Station names appear nowhere else: Discord's `cumetrie` choices, `/acum`, the Live message, the website's picker and the Terms of Service all read them from that file, and copy tests check that no other text names one. Only MP3 streams play (DizoManele is in the file but commented out: its server only sends AAC).
+
+- **One connection per station, only while somebody listens.** Each station has its own hub (`src/radios.rs`, `src/hub.rs`). A hub with nobody on it has no task, no connection, no decoder: a few hundred bytes. The first server or browser on a station opens its one connection; the hub closes it 10 s (`IDLE_GRACE`) after the last one left. Ten servers and fifty browsers on one station are still one connection to it. A station nobody listens to is never contacted.
+- **Song titles come in-band.** The connection asks for ICY metadata (`Icy-MetaData: 1`); `src/icy.rs` cuts the metadata blocks out of the byte stream (any chunking, blocks split across reads) and reads `StreamTitle`, so the decoder and `/live` get pure MP3 and no second request is ever made for the song. `src/title.rs` decides what is shown: links, phone numbers, `@`, the station's own name, slogans ("radio", "asculți"), one-word titles, jingles are dropped (then only the station's name is shown); "[video oficial]", years, "(Radio Edit)", a leading channel name and a " | show" tail are removed; emoji go. The rules and real samples are in its tests.
+- **`/api/now`, `/api/stats`, the pages and `HEAD /live...` never connect**: they read the hubs' memory.
+- **Switching** (`/radio cumetrie:` while playing): the server's track is replaced by one on the new station's hub, in the same voice channel; the old hub closes after its grace if nobody else is on it. The website switches the `<audio>` to `/live/<id>` (one new request; the old response is dropped).
+- **Failures**: per station, exponential backoff with jitter over its mirrors, at most 5 attempts, then the servers on that station are told and left, its browsers' responses end, and the station rests 60 s before anyone can make the bot try it again.
+- **Measured**: see `--bench-stations` in [Scaling notes](#scaling-notes).
+
 ### Web player
 
-`GET /live` streams the radio to the browser, for a play button on the site: `<audio src="/live" preload="none">`.
+`GET /live/<id>` streams a station to the browser, for the play button on the site (`GET /live` is the default station, kept for older pages). The page's picker ("Ce cumetrie vrei?") sets the `<audio>`'s address; the choice is kept in the browser's `localStorage` (`dfm-station`).
 
 - **No new upstream connection, no re-encode.** The hub's one connection to the station is tapped before decoding (`src/hub.rs` `Tap`): the network task cuts the raw bytes into whole MP3 frames (`src/mp3.rs`, sync word and header, a frame only counts when the next frame's header follows it, so false syncs and cut frames are dropped) and hands each batch to every web listener (`src/live.rs`). The bytes are the station's own 128 kbps MP3, which every browser plays (iOS Safari included); a batch is one shared buffer (`bytes::Bytes`) referenced by every listener's queue, never copied per listener.
 - **Clean start**: a new listener gets the last 2 s of audio at once, starting on a frame header, then follows live, so playback starts quickly and the decoder never sees half a frame. The first frame may lean on the previous frame's bit reservoir; decoders skip that one frame.
 - **Lifetime**: a web listener keeps the hub's upstream open exactly like a playing server does; the hub closes it `IDLE_GRACE` (10 s) after the last listener of either kind left. While only browsers listen, the MP3 decoder and Opus encoder are stopped (no server needs them); they start again, on fresh state, when a server plays, and keep running for 10 s after the last server left (a server switching channels does not restart them). Discord's idle behaviour is unchanged. If the hub gives up on the station (5 failures), every `/live` response ends.
 - **Slow listeners never stall anything**: each listener has its own queue, bounded at 256 KiB (about 16 s of audio). The hub only appends and never waits; a listener that falls further behind (a paused tab, a connection slower than 128 kbps) is disconnected and its queue freed at once. The browser can simply reconnect.
-- **Cap**: `WEB_LISTENERS_MAX` (default 100) browsers at once; the next one gets `503` with `Retry-After: 60` and "Sala e plină, toate mesele sunt ocupate. Mai încearcă peste câteva minute, ospătarul îți păstrează locul." (`text/plain`). `WEB_PLAYER=0` removes the route: `/live` is then the 404 page (GET and HEAD), and `web_listeners` stays 0.
+- **Cap**: `WEB_LISTENERS_MAX` (default 100) browsers at once, over all stations together; the next one gets `503` with `Retry-After: 60` and "Sala e plină, toate mesele sunt ocupate. Mai încearcă peste câteva minute, ospătarul îți păstrează locul." (`text/plain`). `WEB_PLAYER=0` removes the route: `/live` is then the 404 page (GET and HEAD), and `web_listeners` stays 0.
 - **Headers**: `Content-Type: audio/mpeg`, `Cache-Control: no-store`, `X-Accel-Buffering: no` (nginx must not buffer it), `X-Content-Type-Options: nosniff`, no `Content-Length` (HTTP/1.1 sends it chunked). `HEAD /live` answers the same headers (or the 503) without becoming a listener and without opening the upstream.
 - **Range requests / Safari**: a `Range` header is ignored and answered `200` with the stream from live, no `Content-Range`, no `Accept-Ranges`. That is what Icecast and SHOUTcast do (Icecast's `format.c` builds every listener response as `200` and never reads `Range`), and it is how Safari, desktop and iOS, plays every Icecast MP3 radio: with no length and no range support it treats the resource as a live broadcast (no seek bar). The `206` answer to the `Range: bytes=0-1` probe that iOS AVPlayer is known to need applies to files with a length (podcasts, video), not to endless streams. Not verified on a real iPhone here: check once on the deployed site.
 - **Logs**: `web listener joined` / `web listener left` / `web listener too slow, disconnected` at info level, with the current count (`web_listeners`); never an IP or any other request data. Nothing is stored.
@@ -150,7 +161,8 @@ See [`.env.example`](.env.example).
 | `OWNER_GUILD_ID` | unset | Guild where the owners' `/sterge-dedicatie` is registered (guild command only). Unset: not registered. |
 | `HTTP_BIND` | `0.0.0.0:8080` | Web server bind address. |
 | `WEB_PLAYER` | `1` | `0` turns the website's radio stream (`/live`) off: the route answers the 404 page. |
-| `WEB_LISTENERS_MAX` | `100` | Browsers on `/live` at once (1 to 10000); the next one gets a 503. |
+| `WEB_LISTENERS_MAX` | `100` | Browsers on `/live` and `/live/<id>` at once, all stations together (1 to 10000); the next one gets a 503. |
+| `DEFAULT_STATION` | first line of `stations.txt` | Id of the station `/radio` plays for a server that never chose one, `/live` streams and the website shows first (e.g. `nebunya`). An unknown id stops the bot at startup with the list of ids. |
 | `SITE_URL` | `https://davinci-fm.mario-theodor.ro` | Used in `/ajutor` links. |
 | `CONTACT` | unset | Contact line on `/terms` and `/privacy`. |
 | `MAX_ACTIVE_GUILDS` | `0` | Max servers playing at once (0 = unlimited). |
@@ -190,10 +202,10 @@ docker compose logs -f
 curl -s http://127.0.0.1:3015/health
 ```
 
-nginx proxies `davinci-fm.mario-theodor.ro` to `http://127.0.0.1:3015`. The web player's `/live` must not be buffered or cut off by nginx; the response already says `X-Accel-Buffering: no`, but a dedicated location makes it explicit and lifts the read timeout (the stream never ends, and the default 60 s `proxy_read_timeout` only bites during an upstream outage, but then it would cut every listener):
+nginx proxies `davinci-fm.mario-theodor.ro` to `http://127.0.0.1:3015`. The web player's `/live` and `/live/<id>` must not be buffered or cut off by nginx; the response already says `X-Accel-Buffering: no`, but a dedicated location makes it explicit and lifts the read timeout (the stream never ends, and the default 60 s `proxy_read_timeout` only bites during an upstream outage, but then it would cut every listener):
 
 ```nginx
-location = /live {
+location ^~ /live {
     proxy_pass http://127.0.0.1:3015;
     proxy_http_version 1.1;
     proxy_set_header Connection "";
@@ -210,7 +222,7 @@ nginx's `send_timeout` (default 60 s) stays: it closes a browser that stopped re
 
 ```sh
 cargo test                              # unit tests
-cargo test -- --ignored --nocapture     # live check: every mirror decodes to 48 kHz stereo at real-time rate, /currentsong parses, a web-only hub starts its decoder when a guild joins (also starts the site preview: filter it out or set PREVIEW_SECS)
+cargo test -- --ignored --nocapture     # live check: every station once (5 s, metadata cut out, whole MP3 frames that decode, titles printed; LIVE_DUMP_DIR=<dir> writes <id>.mp3 for ffprobe), the default station's mirrors decode at real-time rate, a web-only hub starts its decoder when a guild joins (also starts the site preview: filter it out or set PREVIEW_SECS)
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
@@ -220,17 +232,17 @@ libopus is built from source by `libopus_sys` and needs **cmake**. On Windows wi
 
 ## Scaling notes
 
-- Source (internal, not shown to users): Radio Tequila Manele, SHOUTcast mirrors `asculta`/`live`/`live2.radiotequila.ro:7000`. The station is named publicly only in the Terms of Service; branding in song metadata is stripped before display.
+- Sources: the stations in `stations.txt` (see [Stations](#stations)), SHOUTcast/Icecast MP3 at 128 kbps (one at 320). Named publicly in the Discord choices, the site's picker and the Terms of Service, all from that file.
 - Target: about 40 concurrent voice streams.
 - **One upstream for everybody** (`src/hub.rs`, `src/upstream.rs`). The hub holds a single HTTP connection to a mirror, decodes the MP3 once, resamples 44.1 to 48 kHz once (rubato `FftFixedInOut`, 882 frames in, 960 out: the exact 147:160 ratio, so pitch and speed are untouched) and encodes Opus once (20 ms frames, 96 kbps by default). Every playing server subscribes and gets the same encoded frames (`Arc<[u8]>`, no copies).
 - **Fan-out**: each subscriber has its own bounded queue (150 frames, 3 s). The hub never waits for a subscriber: a full queue marks that subscriber as overflowed and it jumps to the live position; the others are not affected. A new subscriber starts from live audio with about 1 s of cushion (50 frames), not from the start of the station's connect burst. The audio queued for a server is at most 150 shared frames of about 240 bytes (roughly 40 kB of references into buffers all servers share).
-- **Lifetime**: the hub connects when the first server subscribes and disconnects about 10 s after the last one leaves. Mirror failover, backoff and giving up live in the hub.
+- **Lifetime**: a station's hub connects when the first server or browser on that station arrives and disconnects about 10 s after the last one leaves. Mirror failover, backoff and giving up live in the hub, per station.
 - **No per-server encode**: songbird forwards the hub's Opus frames untouched (its passthrough path) while a server's volume is 100%. At any other volume songbird decodes, scales and re-encodes that server's audio itself, which costs about one Opus decode and one encode per such server.
 - **Sound effects** (`/efect`): while a clip plays, that server alone leaves passthrough: songbird decodes the radio and the clip, mixes them and encodes the result. `--bench-audio` section (c) measures exactly that (two Opus decodes, the mix, one encode at the default settings): about 33 to 35 ms/s on the development PC, on a busy run where one encode alone measured about 22 ms/s, so roughly one and a half encodes, 3.5% of one core, per server playing an effect and only for the clip's length (at most 15 s). Worst case, 40 servers each playing a 15 s clip as soon as the 30 s cooldown allows (mixing a third of the time): about half a core on that PC. In practice effects are rare; while one lasts, its server costs what a server at a volume other than 100% costs, plus about 10 ms/s for the second decode and the mix.
 - **Measured cost** (`davinci-fm --bench-audio [seconds]`, no token needed; figures are ms of CPU per second of audio on the development PC, release build): MP3 decode + resample about 2 ms/s; one Opus encode at 96 kbps about 15 ms/s at complexity 10, about 12 at 7, about 9 to 10 at 5 or 6; at songbird's former 128 kbps default about 16. Before the hub, 40 servers paid decode + encode 40 times (about 740 ms/s, three quarters of a core); now it is paid once (about 17 ms/s).
 - **Opus settings**: `DFM_OPUS_BITRATE` (default 96000; the source is 128 kbps MP3, and 96 kbps Opus stereo is above the point where music is generally considered transparent) and `DFM_OPUS_COMPLEXITY` (default 10, the libopus default and best quality). The encoder runs once for the whole bot, so lowering the complexity saves at most a few ms/s there; it only pays off when many servers use a volume other than 100%, because the same value is given to songbird's own encoder. 6 or 7 is then a reasonable choice: lower values make the encoder skip part of its analysis, which costs some quality on dense music.
 - **Web player** (`/live`, see [Web player](#web-player)): no decode, no encode, no extra upstream connection. Per listener the bot appends a reference to a shared buffer to a queue and writes it to the socket, a few times a second. Measured with the release build in `WEB_ONLY` mode on the development PC (Windows, real station, `curl` clients on loopback, 30 s per step, CPU of the bot process only): idle 0 ms/s; 1 listener 2.1 ms/s (that is the upstream connection itself: HTTP read plus frame sync; the decoder stays off without servers); 10 listeners 3.1 ms/s; 100 listeners 17.7 ms/s, under 2% of one core, so about 0.16 ms/s per listener. Memory: 21 MB idle, 23 MB with one listener, 25 MB with 100 (queues hold references to shared buffers; a listener's queue is capped at 256 KiB and normally holds a few KB). With servers playing, the decoder and Opus encoder run anyway (about 17 ms/s, above) and web listeners add only their own share. **Bandwidth is the real cost**: each listener is the station's 128 kbit/s, about 16 kB/s or 58 MB an hour; 100 listeners (the default cap) need about 13 Mbit/s of upload and 5.8 GB an hour, plus whatever Cloudflare/nginx add. Size `WEB_LISTENERS_MAX` to the VPS's port and traffic allowance.
-- The tokio runtime has 2 worker threads; nothing polls in a busy loop (per-server housekeeping ticks every 15 s, the song lookup is shared and cached 15 s, website numbers are cached 5 s).
+- The tokio runtime has 2 worker threads; nothing polls in a busy loop (per-server housekeeping ticks every 15 s, songs are read from the hubs' memory, website answers are cached 5 s).
 - The active voice connection count is logged at info level whenever it changes and is exposed as `playing` in `/health`.
 
 ## Verification checklist (Discord app verification)
@@ -242,4 +254,4 @@ libopus is built from source by `libopus_sys` and needs **cmake**. On Windows wi
 
 ## Roadmap
 - v1: live manele stream (this).
-- v2 (idea): its own radio built from the Tequila Music TV library (`https://tequilamusic.net/rsslib.xml`, 1087 titles). Audio sourced and compressed ahead of time, then played on shuffle.
+- v2 (idea): its own radio built from a manele music TV library (about 1087 titles). Audio sourced and compressed ahead of time, then played on shuffle.

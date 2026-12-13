@@ -3,7 +3,7 @@ name = "davinci-fm"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
-description = "Discord bot that streams live Radio Tequila into a voice channel"
+description = "Discord bot that streams live manele radio stations into voice channels and a website player"
 license = "MIT"
 publish = false
 

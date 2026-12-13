@@ -15,6 +15,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY vendor ./vendor
 COPY src ./src
 COPY docs ./docs
+COPY stations.txt ./
 COPY assets ./assets
 # Registry and target dir live in BuildKit cache mounts, so dependency builds are reused.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
