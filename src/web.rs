@@ -1,19 +1,26 @@
-//! Tiny HTTP server: landing page, terms, privacy, logo, easter eggs and health.
+//! Tiny HTTP server: landing page, terms, privacy, logo, easter eggs, health and the
+//! web player's stream (`/live`).
 
+use std::convert::Infallible;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use axum::body::Body;
 use axum::extract::State;
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderName, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
+use bytes::Bytes;
 
 use crate::config::{Config, INVITE_URL};
 use crate::dedication::SiteEntry;
+use crate::hub::Hub;
 use crate::nowplaying::{api_now_body, NowCache};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -66,12 +73,20 @@ struct Pages {
     not_found: String,
 }
 
+/// The web player: `/live` streams the hub's MP3 to browsers. Absent with `WEB_PLAYER=0`.
+pub struct Radio {
+    pub hub: Arc<Hub>,
+    /// `WEB_LISTENERS_MAX`.
+    pub max: usize,
+}
+
 #[derive(Clone)]
 struct AppState {
     stats: Arc<Stats>,
     now: Arc<NowCache>,
     pages: Arc<Pages>,
     live: Option<Arc<dyn Live>>,
+    radio: Option<Arc<Radio>>,
     stats_json: Arc<Cached>,
     dedications_json: Arc<Cached>,
 }
@@ -375,14 +390,19 @@ async fn api_now(State(state): State<AppState>) -> Response {
         .into_response()
 }
 
-/// `/api/stats` body. Without a bot in this process (`WEB_ONLY`) every number is null
-/// and the page hides the line.
-pub fn stats_body(live: Option<(usize, usize, usize)>) -> String {
+/// `/api/stats` body. Without a bot in this process (`WEB_ONLY`) the Discord numbers are
+/// null and the page hides the line. `web_listeners` (browsers on `/live`) is always a
+/// number: 0 with the player off.
+pub fn stats_body(live: Option<(usize, usize, usize)>, web_listeners: usize) -> String {
     match live {
-        Some((servers, playing, listeners)) => {
-            serde_json::json!({"servers": servers, "playing": playing, "listeners": listeners})
-        }
-        None => serde_json::json!({"servers": null, "playing": null, "listeners": null}),
+        Some((servers, playing, listeners)) => serde_json::json!({
+            "servers": servers, "playing": playing, "listeners": listeners,
+            "web_listeners": web_listeners,
+        }),
+        None => serde_json::json!({
+            "servers": null, "playing": null, "listeners": null,
+            "web_listeners": web_listeners,
+        }),
     }
     .to_string()
 }
@@ -424,14 +444,81 @@ fn json(body: String) -> Response {
 
 async fn api_stats(State(state): State<AppState>) -> Response {
     json(state.stats_json.get(|| {
-        stats_body(state.live.as_ref().map(|live| {
-            (
-                state.stats.guilds.load(Ordering::Relaxed),
-                state.stats.playing.load(Ordering::Relaxed),
-                live.listeners(),
-            )
-        }))
+        stats_body(
+            state.live.as_ref().map(|live| {
+                (
+                    state.stats.guilds.load(Ordering::Relaxed),
+                    state.stats.playing.load(Ordering::Relaxed),
+                    live.listeners(),
+                )
+            }),
+            state.radio.as_ref().map_or(0, |r| r.hub.web_listeners()),
+        )
     }))
+}
+
+/// `/live` over `WEB_LISTENERS_MAX`: plain text, in the house's voice.
+pub const LIVE_FULL: &str =
+    "Sala e plină, toate mesele sunt ocupate. Mai încearcă peste câteva minute, ospătarul îți păstrează locul.\n";
+
+/// Headers of the `/live` stream (GET and HEAD). No Content-Length: it never ends, so
+/// HTTP/1.1 sends it chunked. Range requests get the same 200 and the stream from live
+/// (README: "Web player").
+fn live_headers() -> [(HeaderName, &'static str); 4] {
+    [
+        (header::CONTENT_TYPE, "audio/mpeg"),
+        (header::CACHE_CONTROL, "no-store"),
+        (HeaderName::from_static("x-accel-buffering"), "no"),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+    ]
+}
+
+fn live_full() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::RETRY_AFTER, "60"),
+        ],
+        LIVE_FULL,
+    )
+        .into_response()
+}
+
+/// `GET /live`: the radio as one endless MP3 response, while there is room.
+async fn live_stream(State(state): State<AppState>) -> Response {
+    let Some(radio) = state.radio.as_ref() else {
+        return not_found(State(state)).await;
+    };
+    match radio.hub.listen(radio.max) {
+        Some(listener) => (live_headers(), Body::from_stream(listener)).into_response(),
+        None => live_full(),
+    }
+}
+
+/// A body that ends at once without saying its length, so a HEAD answer carries the
+/// same framing headers as the GET one.
+struct NoBody;
+
+impl futures_core::Stream for NoBody {
+    type Item = Result<Bytes, Infallible>;
+
+    fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Poll::Ready(None)
+    }
+}
+
+/// `HEAD /live`: what a GET would answer, without becoming a listener (it neither
+/// counts nor opens the upstream).
+async fn live_head(State(state): State<AppState>) -> Response {
+    let Some(radio) = state.radio.as_ref() else {
+        return not_found(State(state)).await;
+    };
+    if radio.hub.web_listeners() >= radio.max {
+        return live_full();
+    }
+    (live_headers(), Body::from_stream(NoBody)).into_response()
 }
 
 async fn api_dedications(State(state): State<AppState>) -> Response {
@@ -492,16 +579,25 @@ pub fn router(
     now: Arc<NowCache>,
     site: &Site,
     live: Option<Arc<dyn Live>>,
+    radio: Option<Radio>,
 ) -> Router {
+    let player = radio.is_some();
     let state = AppState {
         stats,
         now,
         pages: Arc::new(Pages::render(site)),
         live,
+        radio: radio.map(Arc::new),
         stats_json: Arc::default(),
         dedications_json: Arc::default(),
     };
-    Router::new()
+    // `WEB_PLAYER=0`: no route, so `/live` is the 404 page like any unknown path.
+    let router = if player {
+        Router::new().route("/live", get(live_stream).head(live_head))
+    } else {
+        Router::new()
+    };
+    router
         .route("/", get(index))
         .route("/terms", get(terms))
         .route("/privacy", get(privacy))
@@ -525,11 +621,12 @@ pub async fn serve(
     stats: Arc<Stats>,
     now: Arc<NowCache>,
     live: Option<Arc<dyn Live>>,
+    radio: Option<Radio>,
 ) {
     // The dedications section needs a bot in this process and both switches on.
     let show = live.is_some() && config.dedications.enabled && config.dedications.site;
     let site = Site::new(&config.site_url, config.contact.as_deref()).dedications(show);
-    let app = router(stats, now, &site, live);
+    let app = router(stats, now, &site, live, radio);
     let listener = match tokio::net::TcpListener::bind(&config.http_bind).await {
         Ok(l) => l,
         Err(e) => {
@@ -745,6 +842,7 @@ mod tests {
             test_now(),
             &Site::new("http://localhost", None),
             None,
+            None,
         );
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
@@ -815,16 +913,19 @@ mod tests {
 
     #[test]
     fn stats_json_shape() {
-        let v: serde_json::Value = serde_json::from_str(&stats_body(Some((3, 2, 17)))).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&stats_body(Some((3, 2, 17)), 5)).unwrap();
         assert_eq!(
             (&v["servers"], &v["playing"], &v["listeners"]),
             (&3.into(), &2.into(), &17.into())
         );
-        assert_eq!(v.as_object().map(|o| o.len()), Some(3));
-        // WEB_ONLY: no bot in this process, the page hides the line.
-        let v: serde_json::Value = serde_json::from_str(&stats_body(None)).unwrap();
+        assert_eq!(v["web_listeners"], 5);
+        assert_eq!(v.as_object().map(|o| o.len()), Some(4));
+        // WEB_ONLY: no bot in this process, the page hides the line. The web player
+        // still runs there, so its count is still a number.
+        let v: serde_json::Value = serde_json::from_str(&stats_body(None, 0)).unwrap();
         assert!(v["servers"].is_null() && v["playing"].is_null() && v["listeners"].is_null());
-        assert_eq!(v.as_object().map(|o| o.len()), Some(3));
+        assert_eq!(v["web_listeners"], 0);
+        assert_eq!(v.as_object().map(|o| o.len()), Some(4));
     }
 
     #[test]
@@ -925,6 +1026,7 @@ mod tests {
                 test_now(),
                 &Site::new("http://localhost", None),
                 live,
+                None,
             );
             tokio::spawn(async move {
                 let _ = axum::serve(listener, app).await;
@@ -947,7 +1049,7 @@ mod tests {
         let v = get(&with_bot, "/api/stats").await;
         assert_eq!(
             v,
-            serde_json::json!({"servers": 4, "playing": 2, "listeners": 17})
+            serde_json::json!({"servers": 4, "playing": 2, "listeners": 17, "web_listeners": 0})
         );
         let v = get(&with_bot, "/api/dedications").await;
         assert_eq!(v.as_array().map(Vec::len), Some(3));
@@ -1076,6 +1178,7 @@ mod tests {
             test_now(),
             &Site::new("http://localhost", None),
             None,
+            None,
         );
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
@@ -1115,25 +1218,249 @@ mod tests {
         assert_eq!(r.text().await.unwrap(), EGGS_JS);
     }
 
-    /// Dev preview of the site: `PREVIEW_SECS=120 cargo test preview_site -- --ignored`,
-    /// then open http://127.0.0.1:18080/.
+    /// A station for the web player tests: the test MP3 frame, in real time, through
+    /// the hub's tap (as the real upstream does).
+    struct TestStation;
+
+    #[serenity::async_trait]
+    impl crate::hub::Source for TestStation {
+        async fn run(&self, _mirror: usize, mut sink: crate::hub::Sink) -> Result<(), String> {
+            let mut tap = sink.take_tap();
+            for n in 0u32.. {
+                let frame = crate::mp3::test_frame(n % 3 == 0, n as u8);
+                if tap.push(&frame).is_none() {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(26)).await;
+            }
+            Ok(())
+        }
+    }
+
+    fn test_radio(max: usize) -> (Arc<Hub>, Radio) {
+        let (hub, _events) = Hub::new(Arc::new(TestStation), crate::hub::IDLE_GRACE);
+        let radio = Radio {
+            hub: hub.clone(),
+            max,
+        };
+        (hub, radio)
+    }
+
+    async fn serve_test(radio: Option<Radio>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let app = router(
+            Arc::new(Stats::default()),
+            test_now(),
+            &Site::new("http://localhost", None),
+            None,
+            radio,
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    }
+
+    /// Reads from a `/live` response until `n` bytes came in.
+    async fn read_live(r: &mut reqwest::Response, n: usize) -> Vec<u8> {
+        let mut got = Vec::new();
+        while got.len() < n {
+            let chunk = tokio::time::timeout(Duration::from_secs(5), r.chunk())
+                .await
+                .expect("audio in time")
+                .unwrap()
+                .expect("stream still open");
+            got.extend_from_slice(&chunk);
+        }
+        got
+    }
+
+    fn assert_live_headers(r: &reqwest::Response) {
+        let h = r.headers();
+        assert_eq!(h[header::CONTENT_TYPE], "audio/mpeg");
+        assert_eq!(h[header::CACHE_CONTROL], "no-store");
+        assert_eq!(h["x-accel-buffering"], "no");
+        assert!(h.get(header::CONTENT_LENGTH).is_none(), "{h:?}");
+        assert!(h.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+    }
+
     #[tokio::test]
+    async fn live_streams_whole_mp3_frames_with_stream_headers() {
+        let (hub, radio) = test_radio(10);
+        let addr = serve_test(Some(radio)).await;
+        let client = reqwest::Client::new();
+        let mut r = client
+            .get(format!("http://{addr}/live"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert_live_headers(&r);
+        assert_eq!(r.headers()[header::TRANSFER_ENCODING], "chunked");
+        let got = read_live(&mut r, 20 * 418).await;
+        // Starts on a frame header and is made of whole frames, in order.
+        let mut pos = 0;
+        let mut tags = Vec::new();
+        while pos + 4 <= got.len() {
+            let h = crate::mp3::Header::parse(&got[pos..]).expect("frame boundary");
+            tags.push(got[pos + 4]);
+            pos += h.len;
+        }
+        assert!(
+            tags.windows(2).all(|w| w[1] == w[0].wrapping_add(1)),
+            "{tags:?}"
+        );
+        assert_eq!(hub.web_listeners(), 1);
+
+        // Safari's probe asks for two bytes: it gets the stream, 200, from live.
+        let mut ranged = client
+            .get(format!("http://{addr}/live"))
+            .header(header::RANGE, "bytes=0-1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ranged.status(), 200);
+        assert_live_headers(&ranged);
+        assert!(ranged.headers().get(header::CONTENT_RANGE).is_none());
+        let got = read_live(&mut ranged, 1000).await;
+        assert!(crate::mp3::Header::parse(&got).is_some());
+        assert_eq!(hub.web_listeners(), 2);
+
+        // A browser closing the tab leaves (noticed at the next write).
+        drop(r);
+        drop(ranged);
+        for _ in 0..100 {
+            if hub.web_listeners() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(hub.web_listeners(), 0);
+    }
+
+    #[tokio::test]
+    async fn live_answers_503_over_the_cap_and_head_never_listens() {
+        let (hub, radio) = test_radio(2);
+        let addr = serve_test(Some(radio)).await;
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/live");
+
+        // HEAD: the GET's headers, no body, no listener, no upstream.
+        let r = client.head(&url).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        assert_live_headers(&r);
+        assert!(r.bytes().await.unwrap().is_empty());
+        assert_eq!(hub.web_listeners(), 0);
+        assert!(!hub.running(), "HEAD opened the upstream");
+
+        let mut a = client.get(&url).send().await.unwrap();
+        let mut b = client.get(&url).send().await.unwrap();
+        read_live(&mut a, 400).await;
+        read_live(&mut b, 400).await;
+        let v: serde_json::Value = client
+            .get(format!("http://{addr}/api/stats"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .map(|t| serde_json::from_str(&t).unwrap())
+            .unwrap();
+        assert_eq!(v["web_listeners"], 2);
+
+        let full = client.get(&url).send().await.unwrap();
+        assert_eq!(full.status(), 503);
+        assert_eq!(
+            full.headers()[header::CONTENT_TYPE],
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(full.headers()[header::CACHE_CONTROL], "no-store");
+        assert!(full.headers().contains_key(header::RETRY_AFTER));
+        let text = full.text().await.unwrap();
+        assert_eq!(text, LIVE_FULL);
+        assert!(text.contains("mesele sunt ocupate"));
+        assert!(!text.to_lowercase().contains("tequila"));
+        assert!(text.chars().all(|c| (c as u32) < 0x2000), "no emoji");
+        let head = client.head(&url).send().await.unwrap();
+        assert_eq!(head.status(), 503);
+        assert_eq!(hub.web_listeners(), 2, "refused requests do not count");
+    }
+
+    #[tokio::test]
+    async fn live_is_a_404_when_the_player_is_off() {
+        let addr = serve_test(None).await;
+        let client = reqwest::Client::new();
+        let r = client
+            .get(format!("http://{addr}/live"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 404);
+        assert!(r.text().await.unwrap().contains("Masa asta nu există."));
+        let r = client
+            .head(format!("http://{addr}/live"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 404);
+        let v: serde_json::Value = client
+            .get(format!("http://{addr}/api/stats"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .map(|t| serde_json::from_str(&t).unwrap())
+            .unwrap();
+        assert_eq!(v["web_listeners"], 0);
+    }
+
+    /// Dev preview of the site, with the real radio on `/live`:
+    /// `PREVIEW_SECS=120 cargo test preview_site -- --ignored`, then open
+    /// http://127.0.0.1:18080/ (`PREVIEW_PORT` picks another port). Every answer carries
+    /// `Access-Control-Allow-Origin: *` here, and only here: a page served from another
+    /// origin (a designer's dev server) may then use the stream with Web Audio
+    /// (`crossorigin="anonymous"`, for a visualiser) and fetch the APIs. Production is
+    /// same-origin and sends no CORS header; a plain `<audio src>` never needs one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore]
     async fn preview_site() {
         let secs = std::env::var("PREVIEW_SECS")
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(60);
+        let port: u16 = std::env::var("PREVIEW_PORT")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(18080);
         let stats = Arc::new(Stats::default());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:18080")
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
             .await
             .unwrap();
+        let client = crate::player::http_client().unwrap();
+        let (hub, _events) = Hub::new(
+            Arc::new(crate::upstream::HttpMp3::new(
+                client.clone(),
+                crate::upstream::OpusSettings::default(),
+            )),
+            crate::hub::IDLE_GRACE,
+        );
         let app = router(
             stats,
-            Arc::new(NowCache::new(crate::player::http_client().unwrap())),
-            &Site::new("http://127.0.0.1:18080", None),
+            Arc::new(NowCache::new(client)),
+            &Site::new(&format!("http://127.0.0.1:{port}"), None),
             Some(Arc::new(FakeLive::demo())),
-        );
+            Some(Radio { hub, max: 100 }),
+        )
+        .layer(axum::middleware::map_response(|mut r: Response| async {
+            r.headers_mut().insert(
+                header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                header::HeaderValue::from_static("*"),
+            );
+            r
+        }));
+        println!("preview on http://127.0.0.1:{port}/ (radio: /live) for {secs} s");
         let _ = tokio::time::timeout(Duration::from_secs(secs), axum::serve(listener, app)).await;
     }
 }

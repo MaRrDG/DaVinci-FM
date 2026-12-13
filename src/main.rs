@@ -10,7 +10,9 @@ mod handler;
 mod hub;
 mod i18n;
 mod jitter;
+mod live;
 mod moderation;
+mod mp3;
 mod nowplaying;
 mod player;
 mod presence;
@@ -180,6 +182,16 @@ async fn run(config: Arc<Config>) -> ExitCode {
         user_cooldown_secs = config.effect_limits.user.as_secs(),
         "sound effects (/efect, EFFECTS=0 disables)"
     );
+    // The website's radio player taps the same upstream (README: "Web player").
+    let radio = config.web_player.then(|| web::Radio {
+        hub: hub.clone(),
+        max: config.web_listeners_max,
+    });
+    info!(
+        enabled = config.web_player,
+        max_listeners = config.web_listeners_max,
+        "web player (/live, WEB_PLAYER=0 disables)"
+    );
     let player = Arc::new(Player::new(
         songbird.clone(),
         hub,
@@ -198,7 +210,7 @@ async fn run(config: Arc<Config>) -> ExitCode {
         let stats = stats.clone();
         // Live numbers and dedications only exist where the bot runs.
         let live = (!config.web_only).then(|| player.clone() as Arc<dyn web::Live>);
-        tokio::spawn(async move { web::serve(&config, stats, now_cache, live).await });
+        tokio::spawn(async move { web::serve(&config, stats, now_cache, live, radio).await });
     }
 
     if config.web_only {

@@ -21,13 +21,14 @@ Invite: <https://discord.com/oauth2/authorize?client_id=1581330677645705361&scop
 | <https://davinci-fm.mario-theodor.ro/privacy> | Privacy Policy (`docs/privacy.md`) |
 | <https://davinci-fm.mario-theodor.ro/health> | `{"status":"ok","guilds":N,"playing":M,"version":"x.y.z"}`, 200 when the gateway is ready, 503 before |
 | <https://davinci-fm.mario-theodor.ro/api/now> | `{"song":"..."}` (or `null`), current song, cached 15 s server-side for all visitors; the landing page polls it every 20 s |
-| <https://davinci-fm.mario-theodor.ro/api/stats> | `{"servers":N,"playing":M,"listeners":L}`: servers the bot is in, servers playing, non-bot members in the bot's voice channels (from the gateway cache). Cached 5 s. All `null` in `WEB_ONLY` mode, and the page hides the line |
+| <https://davinci-fm.mario-theodor.ro/live> | The radio for the browser: one endless MP3 response (`audio/mpeg`, 128 kbps), for `<audio src="/live">`. 503 with a short Romanian line when `WEB_LISTENERS_MAX` browsers are already listening; the 404 page with `WEB_PLAYER=0`. See [Web player](#web-player) |
+| <https://davinci-fm.mario-theodor.ro/api/stats> | `{"servers":N,"playing":M,"listeners":L,"web_listeners":W}`: servers the bot is in, servers playing, non-bot members in the bot's voice channels (from the gateway cache), browsers on `/live`. Cached 5 s. `servers`, `playing` and `listeners` are `null` in `WEB_ONLY` mode, and the page hides the line; `web_listeners` is always a number (0 with the player off) |
 | <https://davinci-fm.mario-theodor.ro/api/dedications> | `[{"table":7,"from":"Mario","to":"Sorinel","line":"...","at":1765570000,"live":true}]`, the last 10 user dedications, newest first, kept across restarts (see [Dedication history](#dedication-history)). `live` is true only for one sent in this run less than 2 minutes ago: the page shows that one as "La microfon", the others in the list below it. Cached 5 s. `[]` when switched off or in `WEB_ONLY` mode |
 | <https://davinci-fm.mario-theodor.ro/logo.jpg> | Logo (`assets/logo.jpg`, also favicon and og:image), cached for a year |
 | `/eggs.js?v=<hash>` | The landing page's easter eggs (`src/site/eggs.js`, 15 of them, numbered in its header; progress in `localStorage`). Asked for by content hash, cached for a year |
 | any other path | The 404 page ("Masa asta nu există."), status 404 |
 
-The bot serves these itself on `HTTP_BIND` (container port 8080, published on the host as `127.0.0.1:3015`), behind nginx/Cloudflare. `CONTACT_PLACEHOLDER` in the docs is replaced with the `CONTACT` env var. Page templates and CSS live in `src/site/` and are compiled into the binary; preview them locally with `PREVIEW_SECS=120 cargo test preview_site -- --ignored` and open <http://127.0.0.1:18080/>.
+The bot serves these itself on `HTTP_BIND` (container port 8080, published on the host as `127.0.0.1:3015`), behind nginx/Cloudflare. `CONTACT_PLACEHOLDER` in the docs is replaced with the `CONTACT` env var. Page templates and CSS live in `src/site/` and are compiled into the binary; preview them locally with `PREVIEW_SECS=120 cargo test preview_site -- --ignored` and open <http://127.0.0.1:18080/> (`PREVIEW_PORT` picks another port). The preview serves the real radio on <http://127.0.0.1:18080/live> (it opens the station's stream while someone listens) and, in the preview only, adds `Access-Control-Allow-Origin: *` to every answer, so a page on another origin (a designer's dev server) can use the stream with Web Audio (`crossorigin="anonymous"`, a visualiser) and fetch the APIs. Production sends no CORS header: the site and `/live` are same-origin, and a plain `<audio src>` never needs one.
 
 ## Commands
 
@@ -107,6 +108,20 @@ Accepted dedications are stored in SQLite (`DB_PATH`, default `davinci.db` next 
 - The clips: `effects/effects.txt` lists `id | file | label`, one per line; the files are Ogg Opus, 48 kHz, mono or stereo, 20 ms frames, normalised to about -16 LUFS (the header of `effects.txt` has the ffmpeg line). To add one, drop the file in `effects/`, add its line, rebuild the image (the folder is copied to `/usr/local/share/davinci-fm/effects`) and restart: no code changes. They are read once at startup into memory (about 1.1 MB for the 8 shipped clips); a bad line or file is logged and skipped, a missing folder means no effects, never a failed start. Labels must be 1 to 100 characters, without emoji or the station's name (checked at load and by the tests). Up to 25 clips the option is a fixed choice list; past that it switches to autocomplete.
 - How it plays: the clip is a second songbird track on the server's call, fed by the same non-blocking Opus feed as the radio (`hub::opus_input`), so nothing touches the shared hub or any other server. Songbird forwards the hub's frames untouched only while exactly one track plays at volume 1.0; with the clip on top it decodes both tracks, mixes them and encodes the result with its own encoder (bitrate `DFM_OPUS_BITRATE`, complexity `DFM_OPUS_COMPLEXITY`), and goes back to passthrough on the first 20 ms after the clip ends with the radio back at 100%. CPU: see [Scaling notes](#scaling-notes).
 
+### Web player
+
+`GET /live` streams the radio to the browser, for a play button on the site: `<audio src="/live" preload="none">`.
+
+- **No new upstream connection, no re-encode.** The hub's one connection to the station is tapped before decoding (`src/hub.rs` `Tap`): the network task cuts the raw bytes into whole MP3 frames (`src/mp3.rs`, sync word and header, a frame only counts when the next frame's header follows it, so false syncs and cut frames are dropped) and hands each batch to every web listener (`src/live.rs`). The bytes are the station's own 128 kbps MP3, which every browser plays (iOS Safari included); a batch is one shared buffer (`bytes::Bytes`) referenced by every listener's queue, never copied per listener.
+- **Clean start**: a new listener gets the last 2 s of audio at once, starting on a frame header, then follows live, so playback starts quickly and the decoder never sees half a frame. The first frame may lean on the previous frame's bit reservoir; decoders skip that one frame.
+- **Lifetime**: a web listener keeps the hub's upstream open exactly like a playing server does; the hub closes it `IDLE_GRACE` (10 s) after the last listener of either kind left. While only browsers listen, the MP3 decoder and Opus encoder are stopped (no server needs them); they start again, on fresh state, when a server plays, and keep running for 10 s after the last server left (a server switching channels does not restart them). Discord's idle behaviour is unchanged. If the hub gives up on the station (5 failures), every `/live` response ends.
+- **Slow listeners never stall anything**: each listener has its own queue, bounded at 256 KiB (about 16 s of audio). The hub only appends and never waits; a listener that falls further behind (a paused tab, a connection slower than 128 kbps) is disconnected and its queue freed at once. The browser can simply reconnect.
+- **Cap**: `WEB_LISTENERS_MAX` (default 100) browsers at once; the next one gets `503` with `Retry-After: 60` and "Sala e plină, toate mesele sunt ocupate. Mai încearcă peste câteva minute, ospătarul îți păstrează locul." (`text/plain`). `WEB_PLAYER=0` removes the route: `/live` is then the 404 page (GET and HEAD), and `web_listeners` stays 0.
+- **Headers**: `Content-Type: audio/mpeg`, `Cache-Control: no-store`, `X-Accel-Buffering: no` (nginx must not buffer it), `X-Content-Type-Options: nosniff`, no `Content-Length` (HTTP/1.1 sends it chunked). `HEAD /live` answers the same headers (or the 503) without becoming a listener and without opening the upstream.
+- **Range requests / Safari**: a `Range` header is ignored and answered `200` with the stream from live, no `Content-Range`, no `Accept-Ranges`. That is what Icecast and SHOUTcast do (Icecast's `format.c` builds every listener response as `200` and never reads `Range`), and it is how Safari, desktop and iOS, plays every Icecast MP3 radio: with no length and no range support it treats the resource as a live broadcast (no seek bar). The `206` answer to the `Range: bytes=0-1` probe that iOS AVPlayer is known to need applies to files with a length (podcasts, video), not to endless streams. Not verified on a real iPhone here: check once on the deployed site.
+- **Logs**: `web listener joined` / `web listener left` / `web listener too slow, disconnected` at info level, with the current count (`web_listeners`); never an IP or any other request data. Nothing is stored.
+- **Cost**: see [Scaling notes](#scaling-notes).
+
 ## Configuration
 
 See [`.env.example`](.env.example).
@@ -132,6 +147,8 @@ See [`.env.example`](.env.example).
 | `OWNER_IDS` | empty | Comma-separated Discord user ids of the bot owners (see [Dedications](#dedications)). Entries that are not ids are logged at startup and ignored. |
 | `OWNER_GUILD_ID` | unset | Guild where the owners' `/sterge-dedicatie` is registered (guild command only). Unset: not registered. |
 | `HTTP_BIND` | `0.0.0.0:8080` | Web server bind address. |
+| `WEB_PLAYER` | `1` | `0` turns the website's radio stream (`/live`) off: the route answers the 404 page. |
+| `WEB_LISTENERS_MAX` | `100` | Browsers on `/live` at once (1 to 10000); the next one gets a 503. |
 | `SITE_URL` | `https://davinci-fm.mario-theodor.ro` | Used in `/ajutor` links. |
 | `CONTACT` | unset | Contact line on `/terms` and `/privacy`. |
 | `MAX_ACTIVE_GUILDS` | `0` | Max servers playing at once (0 = unlimited). |
@@ -171,13 +188,27 @@ docker compose logs -f
 curl -s http://127.0.0.1:3015/health
 ```
 
-nginx proxies `davinci-fm.mario-theodor.ro` to `http://127.0.0.1:3015`. The container has a `HEALTHCHECK` (`davinci-fm --healthcheck`, no curl in the image). Memory limit 512 MB, logs rotated at 3 × 10 MB.
+nginx proxies `davinci-fm.mario-theodor.ro` to `http://127.0.0.1:3015`. The web player's `/live` must not be buffered or cut off by nginx; the response already says `X-Accel-Buffering: no`, but a dedicated location makes it explicit and lifts the read timeout (the stream never ends, and the default 60 s `proxy_read_timeout` only bites during an upstream outage, but then it would cut every listener):
+
+```nginx
+location = /live {
+    proxy_pass http://127.0.0.1:3015;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_buffering off;
+    proxy_cache off;
+    proxy_read_timeout 1h;
+    gzip off;
+}
+```
+
+nginx's `send_timeout` (default 60 s) stays: it closes a browser that stopped reading, which also closes its connection to the bot. Cloudflare passes an endless response through as it comes (no Content-Length), like server-sent events. The container has a `HEALTHCHECK` (`davinci-fm --healthcheck`, no curl in the image). Memory limit 512 MB, logs rotated at 3 × 10 MB.
 
 ## Development
 
 ```sh
 cargo test                              # unit tests
-cargo test -- --ignored --nocapture     # live check: every mirror decodes to 48 kHz stereo at real-time rate, /currentsong parses
+cargo test -- --ignored --nocapture     # live check: every mirror decodes to 48 kHz stereo at real-time rate, /currentsong parses, a web-only hub starts its decoder when a guild joins (also starts the site preview: filter it out or set PREVIEW_SECS)
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
@@ -196,6 +227,7 @@ libopus is built from source by `libopus_sys` and needs **cmake**. On Windows wi
 - **Sound effects** (`/efect`): while a clip plays, that server alone leaves passthrough: songbird decodes the radio and the clip, mixes them and encodes the result. `--bench-audio` section (c) measures exactly that (two Opus decodes, the mix, one encode at the default settings): about 33 to 35 ms/s on the development PC, on a busy run where one encode alone measured about 22 ms/s, so roughly one and a half encodes, 3.5% of one core, per server playing an effect and only for the clip's length (at most 15 s). Worst case, 40 servers each playing a 15 s clip as soon as the 30 s cooldown allows (mixing a third of the time): about half a core on that PC. In practice effects are rare; while one lasts, its server costs what a server at a volume other than 100% costs, plus about 10 ms/s for the second decode and the mix.
 - **Measured cost** (`davinci-fm --bench-audio [seconds]`, no token needed; figures are ms of CPU per second of audio on the development PC, release build): MP3 decode + resample about 2 ms/s; one Opus encode at 96 kbps about 15 ms/s at complexity 10, about 12 at 7, about 9 to 10 at 5 or 6; at songbird's former 128 kbps default about 16. Before the hub, 40 servers paid decode + encode 40 times (about 740 ms/s, three quarters of a core); now it is paid once (about 17 ms/s).
 - **Opus settings**: `DFM_OPUS_BITRATE` (default 96000; the source is 128 kbps MP3, and 96 kbps Opus stereo is above the point where music is generally considered transparent) and `DFM_OPUS_COMPLEXITY` (default 10, the libopus default and best quality). The encoder runs once for the whole bot, so lowering the complexity saves at most a few ms/s there; it only pays off when many servers use a volume other than 100%, because the same value is given to songbird's own encoder. 6 or 7 is then a reasonable choice: lower values make the encoder skip part of its analysis, which costs some quality on dense music.
+- **Web player** (`/live`, see [Web player](#web-player)): no decode, no encode, no extra upstream connection. Per listener the bot appends a reference to a shared buffer to a queue and writes it to the socket, a few times a second. Measured with the release build in `WEB_ONLY` mode on the development PC (Windows, real station, `curl` clients on loopback, 30 s per step, CPU of the bot process only): idle 0 ms/s; 1 listener 2.1 ms/s (that is the upstream connection itself: HTTP read plus frame sync; the decoder stays off without servers); 10 listeners 3.1 ms/s; 100 listeners 17.7 ms/s, under 2% of one core, so about 0.16 ms/s per listener. Memory: 21 MB idle, 23 MB with one listener, 25 MB with 100 (queues hold references to shared buffers; a listener's queue is capped at 256 KiB and normally holds a few KB). With servers playing, the decoder and Opus encoder run anyway (about 17 ms/s, above) and web listeners add only their own share. **Bandwidth is the real cost**: each listener is the station's 128 kbit/s, about 16 kB/s or 58 MB an hour; 100 listeners (the default cap) need about 13 Mbit/s of upload and 5.8 GB an hour, plus whatever Cloudflare/nginx add. Size `WEB_LISTENERS_MAX` to the VPS's port and traffic allowance.
 - The tokio runtime has 2 worker threads; nothing polls in a busy loop (per-server housekeeping ticks every 15 s, the song lookup is shared and cached 15 s, website numbers are cached 5 s).
 - The active voice connection count is logged at info level whenever it changes and is exposed as `playing` in `/health`.
 

@@ -9,6 +9,7 @@ To work, the bot processes the following. Unless section 2 says otherwise, it st
 - **Voice state**: whether members are present in the bot's voice channel (to leave automatically when it is empty, and to count listeners), and whether the bot itself was muted by a moderator. The bot does not know who is speaking and never receives voice audio from users.
 - **Command interactions**: the slash command used and its options, including what you type in `/dedicatie mesaj:` while the bot suggests house lines (autocomplete; not stored). The bot always answers in Romanian.
 - **Dedications** (`/dedicatie`): the display names and user IDs of the sender and of the person it is for, and the message: one of the house lines or a short text of your own (up to 80 characters). See sections 2 and 3.
+- **Website radio player**: when you press play on the website, your browser receives the radio stream directly from the bot's server. Nothing about you is recorded for it: the bot only counts how many browsers are listening at that moment (shown as a number on the website), and its logs say when a listener joined or left, without your IP address or anything else about you.
 - **Sound effects** (`/efect`): which effect was chosen (from a fixed list) and who asked for it. Nothing about it is stored: to space effects out, the bot remembers in memory only, for about a minute, which user ID played one and when (cooldown). The bot's reply in the channel names the server's table number and the effect; Discord itself shows who used the command, as for any slash command.
 
 ## 2. Data the bot stores
@@ -50,7 +51,7 @@ The website list is kept across restarts from the dedication history (section 2)
 ## 4. Data the bot does NOT collect
 - It does not read message content (no Message Content intent).
 - It does not record, receive or store voice audio from users.
-- It keeps no other history: besides the settings file and the dedication history described in section 2, nothing is stored.
+- It keeps no other history: besides the settings file and the dedication history described in section 2, nothing is stored. Listening on the website stores nothing.
 - It does not sell or share data with anyone, and it does not use data for advertising or tracking.
 
 ## 5. Logs

@@ -24,6 +24,10 @@ pub const DEFAULT_EFFECT_COOLDOWN_SECS: u64 = 30;
 pub const DEFAULT_EFFECT_USER_COOLDOWN_SECS: u64 = 60;
 /// Cooldowns longer than a day are surely a typo.
 const MAX_COOLDOWN_SECS: u64 = 86_400;
+/// Browsers on `/live` at once (`WEB_LISTENERS_MAX`).
+pub const DEFAULT_WEB_LISTENERS_MAX: usize = 100;
+/// 10 000 listeners at 128 kbps is 1.3 Gbit/s: more is surely a typo.
+const MAX_WEB_LISTENERS: usize = 10_000;
 pub const INVITE_URL: &str = "https://discord.com/oauth2/authorize?client_id=1581330677645705361&scope=bot+applications.commands&permissions=3230720";
 
 #[derive(Clone)]
@@ -62,6 +66,10 @@ pub struct Config {
     pub effects_dir: PathBuf,
     /// `EFFECT_COOLDOWN_SECS` / `EFFECT_USER_COOLDOWN_SECS`.
     pub effect_limits: Limits,
+    /// `WEB_PLAYER`: the website's radio stream, `/live` (on by default).
+    pub web_player: bool,
+    /// `WEB_LISTENERS_MAX`: browsers on `/live` at once.
+    pub web_listeners_max: usize,
 }
 
 // Never print the token.
@@ -87,6 +95,8 @@ impl fmt::Debug for Config {
             .field("effects_enabled", &self.effects_enabled)
             .field("effects_dir", &self.effects_dir)
             .field("effect_limits", &self.effect_limits)
+            .field("web_player", &self.web_player)
+            .field("web_listeners_max", &self.web_listeners_max)
             .finish()
     }
 }
@@ -207,6 +217,18 @@ impl Config {
                 DEFAULT_EFFECT_USER_COOLDOWN_SECS,
             )?,
         };
+        let web_listeners_max = match non_empty("WEB_LISTENERS_MAX") {
+            Some(v) => v
+                .parse::<usize>()
+                .ok()
+                .filter(|n| (1..=MAX_WEB_LISTENERS).contains(n))
+                .ok_or_else(|| {
+                    format!(
+                        "WEB_LISTENERS_MAX must be a number from 1 to {MAX_WEB_LISTENERS} (WEB_PLAYER=0 turns the player off), got {v:?}"
+                    )
+                })?,
+            None => DEFAULT_WEB_LISTENERS_MAX,
+        };
         let state_file =
             PathBuf::from(non_empty("STATE_FILE").unwrap_or_else(|| DEFAULT_STATE_FILE.to_owned()));
         let site_url = non_empty("SITE_URL")
@@ -238,6 +260,8 @@ impl Config {
                 non_empty("EFFECTS_DIR").unwrap_or_else(|| DEFAULT_EFFECTS_DIR.to_owned()),
             ),
             effect_limits,
+            web_player: switch("WEB_PLAYER"),
+            web_listeners_max,
         })
     }
 
@@ -451,6 +475,25 @@ mod tests {
         for bad in ["-1", "x", "86401", "1.5"] {
             assert!(cfg(&[("DISCORD_TOKEN", "t"), ("EFFECT_COOLDOWN_SECS", bad)]).is_err());
             assert!(cfg(&[("DISCORD_TOKEN", "t"), ("EFFECT_USER_COOLDOWN_SECS", bad)]).is_err());
+        }
+    }
+
+    #[test]
+    fn web_player() {
+        let c = cfg(&[("DISCORD_TOKEN", "t")]).unwrap();
+        assert!(c.web_player);
+        assert_eq!(c.web_listeners_max, 100);
+        let c = cfg(&[
+            ("DISCORD_TOKEN", "t"),
+            ("WEB_PLAYER", "0"),
+            ("WEB_LISTENERS_MAX", "250"),
+        ])
+        .unwrap();
+        assert!(!c.web_player);
+        assert_eq!(c.web_listeners_max, 250);
+        assert!(cfg(&[("WEB_ONLY", "1")]).unwrap().web_player);
+        for bad in ["0", "-1", "x", "10001"] {
+            assert!(cfg(&[("DISCORD_TOKEN", "t"), ("WEB_LISTENERS_MAX", bad)]).is_err());
         }
     }
 

@@ -283,6 +283,41 @@ impl HttpMp3 {
     }
 }
 
+/// Bytes without a single MP3 frame after which the stream is not MP3 (any more).
+const MAX_UNSYNCED: usize = 256 * 1024;
+
+/// The decode + Opus encode thread of one connection, fed through a channel.
+struct Decoding {
+    tx: mpsc::Sender<Vec<u8>>,
+    task: tokio::task::JoinHandle<(Result<(), String>, Sink)>,
+}
+
+impl Decoding {
+    /// Decoding is blocking CPU work: it gets its own thread. Closing the channel (or
+    /// dropping the connection's future, hub going idle) ends the thread.
+    fn start(mut sink: Sink, opus: OpusSettings) -> Self {
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
+        let task = tokio::task::spawn_blocking(move || {
+            let result = Encoder::new(opus).and_then(|mut encoder| {
+                let reader = ChannelReader {
+                    rx,
+                    chunk: Vec::new(),
+                    pos: 0,
+                };
+                decode_mp3(reader, |pcm| encoder.push(pcm, |frame| sink.send(frame)))
+            });
+            (result, sink)
+        });
+        Self { tx, task }
+    }
+
+    /// Closes the channel and waits for the thread: its result, and the sink back.
+    async fn finish(self) -> Result<(Result<(), String>, Sink), String> {
+        drop(self.tx);
+        self.task.await.map_err(|e| format!("decode task: {e}"))
+    }
+}
+
 #[async_trait]
 impl Source for HttpMp3 {
     async fn run(&self, mirror: usize, mut sink: Sink) -> Result<(), String> {
@@ -296,32 +331,49 @@ impl Source for HttpMp3 {
             .map_err(|e| format!("connect: {e}"))?;
         debug!(url, "upstream connected");
 
-        // Decoding is blocking CPU work: it gets its own thread, fed through a channel.
-        // Dropping this future (hub going idle) closes the channel, which ends the thread.
-        let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
-        let opus = self.opus;
-        let decode = tokio::task::spawn_blocking(move || {
-            let mut encoder = Encoder::new(opus)?;
-            let reader = ChannelReader {
-                rx,
-                chunk: Vec::new(),
-                pos: 0,
-            };
-            decode_mp3(reader, |pcm| encoder.push(pcm, |frame| sink.send(frame)))
-        });
+        // Every chunk goes to the web listeners as whole MP3 frames (the tap), and to the
+        // decoder while a guild listens. With web listeners only, the decoder thread is
+        // stopped; it starts again, on fresh state, when a guild comes back.
+        let mut tap = sink.take_tap();
+        let mut idle_sink = Some(sink);
+        let mut decoding: Option<Decoding> = None;
         let network = loop {
-            match response.chunk().await {
-                Ok(Some(bytes)) => {
-                    if tx.send(bytes.to_vec()).await.is_err() {
-                        break Ok(()); // the decoder stopped; its result says why
-                    }
-                }
+            let bytes = match response.chunk().await {
+                Ok(Some(bytes)) => bytes,
                 Ok(None) => break Err("stream ended".to_owned()),
                 Err(e) => break Err(format!("read: {e}")),
+            };
+            let Some(decode) = tap.push(&bytes) else {
+                break Ok(()); // a newer connection took over, or the hub stopped
+            };
+            if tap.unsynced() > MAX_UNSYNCED {
+                break Err("no MP3 frames in the stream".to_owned());
+            }
+            if decode {
+                let d = match decoding.as_mut() {
+                    Some(d) => d,
+                    None => match idle_sink.take() {
+                        Some(sink) => {
+                            debug!("hub: decoder started");
+                            decoding.insert(Decoding::start(sink, self.opus))
+                        }
+                        None => break Ok(()),
+                    },
+                };
+                if d.tx.send(bytes.to_vec()).await.is_err() {
+                    break Ok(()); // the decoder stopped; its result says why
+                }
+            } else if let Some(d) = decoding.take() {
+                // Its "stream ended" is ours: nothing to report.
+                let (_, sink) = d.finish().await?;
+                idle_sink = Some(sink);
+                debug!("hub: only web listeners, decoder paused");
             }
         };
-        drop(tx);
-        let decoded = decode.await.map_err(|e| format!("decode task: {e}"))?;
+        let decoded = match decoding {
+            Some(d) => d.finish().await?.0,
+            None => Ok(()),
+        };
         match (network, decoded) {
             (Err(e), _) | (Ok(()), Err(e)) => Err(e),
             (Ok(()), Ok(())) => Ok(()),
@@ -472,6 +524,56 @@ mod tests {
         });
         assert!(!go_on);
         assert_eq!(calls, 1, "stops at the first refusal");
+    }
+
+    /// Hits the real station: a hub opened by a web listener alone streams MP3 without
+    /// decoding; a guild joining later starts the decoder mid-connection and gets Opus
+    /// audio, while the web listener keeps receiving.
+    /// Run with `cargo test -- --ignored --nocapture`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore]
+    async fn live_decoder_starts_when_a_guild_joins_a_web_only_hub() {
+        use crate::hub::{Hub, Pull};
+        use futures_core::Stream;
+        use std::pin::Pin;
+        use std::task::{Context, Poll, Waker};
+        use std::time::Duration;
+
+        fn take(web: &mut crate::hub::WebListener) -> usize {
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut n = 0;
+            while let Poll::Ready(Some(Ok(b))) = Pin::new(&mut *web).poll_next(&mut cx) {
+                n += b.len();
+            }
+            n
+        }
+
+        let client = crate::player::http_client().unwrap();
+        let source = Arc::new(HttpMp3::new(client, OpusSettings::default()));
+        let (hub, _events) = Hub::new(source, Duration::from_secs(2));
+        let mut web = hub.listen(10).unwrap();
+        // Read like a browser does: a listener that stops reading is dropped.
+        let mut before = 0;
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            before += take(&mut web);
+        }
+        assert!(before > 100_000, "web got {before} bytes in 10 s");
+
+        let mut guild = hub.subscribe();
+        let mut audio = 0;
+        let mut during = 0;
+        for _ in 0..400 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if let Pull::Audio(frame) = guild.pull() {
+                assert!(!frame.is_empty());
+                audio += 1;
+            }
+            during += take(&mut web);
+        }
+        println!("web: {before} B in the first 10 s, {during} B in the next 8 s; guild: {audio} Opus frames in 8 s");
+        assert!(audio > 200, "guild heard {audio} frames in 8 s");
+        assert!(during > 100_000, "web kept streaming: {during} B");
     }
 
     /// Hits the real mirrors: the hub source must deliver valid 20 ms Opus frames carrying

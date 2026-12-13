@@ -11,12 +11,20 @@
 //!   loses audio and resynchronises to live on its next read.
 //! * A new subscriber starts from live with about one second of cushion.
 //! * Mirror rotation, backoff and the give-up threshold live here (`station`).
+//! * The web player (`/live`) taps the same connection before decoding: the raw MP3
+//!   frames go to every [`WebListener`] (`live`). A web listener keeps the upstream open
+//!   like a guild does; with web listeners only, the decoder and the Opus encoder pause
+//!   (see [`Tap`]).
 
 use std::collections::VecDeque;
 use std::io::Cursor;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
+
+use bytes::Bytes;
 
 use serenity::async_trait;
 use songbird::input::{Input, LiveInput, Parsed};
@@ -34,6 +42,8 @@ use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
 use tokio::sync::{mpsc, Notify};
 use tracing::{debug, info, warn};
 
+use crate::live::{Queue, Tee};
+use crate::mp3::Framer;
 use crate::station::{self, MAX_FAILURES};
 
 /// Output sample rate (what Discord voice uses).
@@ -62,21 +72,83 @@ fn lock<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Where a [`Source`] delivers its encoded frames.
+/// Where a [`Source`] delivers its encoded frames (and its raw bytes, see [`Tap`]).
 pub struct Sink {
     emit: Box<dyn FnMut(Frame) -> bool + Send>,
+    tap: Option<Tap>,
 }
 
 impl Sink {
     pub fn new(emit: impl FnMut(Frame) -> bool + Send + 'static) -> Self {
         Self {
             emit: Box::new(emit),
+            tap: None,
         }
     }
 
     /// Hands one frame over. `false` means nobody wants this stream any more: stop.
     pub fn send(&mut self, frame: Frame) -> bool {
         (self.emit)(frame)
+    }
+
+    /// Where the raw upstream bytes go. A sink made outside a hub (tests, benches) gets
+    /// a tap that feeds nobody and always wants decoded audio.
+    pub fn take_tap(&mut self) -> Tap {
+        self.tap.take().unwrap_or_else(|| Tap {
+            target: None,
+            framer: Framer::new(),
+            grace: Duration::ZERO,
+            decode_until: None,
+        })
+    }
+}
+
+/// The raw side of an upstream connection: the bytes as they come off the network, cut
+/// into whole MP3 frames for the web listeners, plus the decision whether decoding (for
+/// the guilds) is needed at all.
+pub struct Tap {
+    target: Option<(Arc<Shared>, u64)>,
+    framer: Framer,
+    grace: Duration,
+    /// Decoding stays on until then: a guild listened less than `grace` ago.
+    decode_until: Option<Instant>,
+}
+
+impl Tap {
+    /// Takes one network chunk. `None`: this connection is stale, stop. Otherwise
+    /// whether the decoded stream is wanted: a guild listens, or did within the grace
+    /// period (so a guild switching channels does not restart the decoder).
+    pub fn push(&mut self, chunk: &[u8]) -> Option<bool> {
+        let frames = self.framer.push(chunk);
+        let Some((shared, epoch)) = &self.target else {
+            return Some(true);
+        };
+        let (guilds, dropped, web) = {
+            let mut state = lock(&shared.state);
+            if state.epoch != *epoch {
+                return None;
+            }
+            let dropped = state.tee.publish(frames);
+            (!state.subs.is_empty(), dropped, state.tee.len())
+        };
+        if dropped > 0 {
+            info!(
+                dropped,
+                web_listeners = web,
+                "web listener too slow, disconnected"
+            );
+            shared.changed.notify_waiters();
+        }
+        let now = Instant::now();
+        if guilds {
+            self.decode_until = Some(now + self.grace);
+        }
+        Some(self.decode_until.is_some_and(|t| now < t))
+    }
+
+    /// Bytes skipped without finding MP3 frames, since the last frame.
+    pub fn unsynced(&self) -> usize {
+        self.framer.unsynced()
     }
 }
 
@@ -140,6 +212,8 @@ struct SubTx {
 #[derive(Default)]
 struct State {
     subs: Vec<SubTx>,
+    /// Web player listeners (`/live`).
+    tee: Tee,
     next_id: u64,
     running: bool,
     /// Bumped per upstream connection; frames from an older connection are ignored.
@@ -172,8 +246,10 @@ impl Shared {
         true
     }
 
+    /// Everybody who keeps the upstream open: guilds and web listeners.
     fn count(&self) -> usize {
-        lock(&self.state).subs.len()
+        let state = lock(&self.state);
+        state.subs.len() + state.tee.len()
     }
 }
 
@@ -251,6 +327,36 @@ impl Drop for Subscriber {
     }
 }
 
+/// One browser on `/live`: the station's MP3 as an HTTP response body. Starts with about
+/// two seconds of recent audio on a frame boundary, then follows live. Ends when the hub
+/// gives up, or drops it for lagging. Dropping it (the browser went away) leaves.
+pub struct WebListener {
+    id: u64,
+    shared: Arc<Shared>,
+    queue: Arc<Queue>,
+}
+
+impl futures_core::Stream for WebListener {
+    type Item = Result<Bytes, std::convert::Infallible>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.queue.poll_pop(cx).map(|batch| batch.map(Ok))
+    }
+}
+
+impl Drop for WebListener {
+    fn drop(&mut self) {
+        let (left, web) = {
+            let mut state = lock(&self.shared.state);
+            (state.tee.remove(self.id), state.tee.len())
+        };
+        self.shared.changed.notify_waiters();
+        if left {
+            info!(web_listeners = web, "web listener left");
+        }
+    }
+}
+
 /// Hub notifications for the player.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HubEvent {
@@ -300,14 +406,9 @@ impl Hub {
                 tx,
                 overflowed: overflowed.clone(),
             });
-            let start = !state.running;
-            state.running = true;
-            (id, start)
+            (id, Self::mark_running(&mut state))
         };
-        if start {
-            tokio::spawn(Arc::clone(self).supervise());
-        }
-        self.shared.changed.notify_waiters();
+        self.started(start);
         Subscriber {
             id,
             shared: self.shared.clone(),
@@ -319,10 +420,50 @@ impl Hub {
         }
     }
 
+    /// Adds a web listener unless `max` are already listening (`None`), starting the
+    /// upstream if it is not running. Must be called from within the tokio runtime.
+    pub fn listen(self: &Arc<Self>, max: usize) -> Option<WebListener> {
+        let (id, queue, start, web) = {
+            let mut state = lock(&self.shared.state);
+            if state.tee.len() >= max {
+                return None;
+            }
+            let (id, queue) = state.tee.add();
+            let start = Self::mark_running(&mut state);
+            (id, queue, start, state.tee.len())
+        };
+        self.started(start);
+        info!(web_listeners = web, "web listener joined");
+        Some(WebListener {
+            id,
+            shared: self.shared.clone(),
+            queue,
+        })
+    }
+
+    /// Browsers on `/live` right now.
+    pub fn web_listeners(&self) -> usize {
+        lock(&self.shared.state).tee.len()
+    }
+
+    /// Whether the upstream task has to be started (it was not running).
+    fn mark_running(state: &mut State) -> bool {
+        let start = !state.running;
+        state.running = true;
+        start
+    }
+
+    fn started(self: &Arc<Self>, start: bool) {
+        if start {
+            tokio::spawn(Arc::clone(self).supervise());
+        }
+        self.shared.changed.notify_waiters();
+    }
+
     /// Current subscribers (playing guilds).
     #[cfg(test)]
     pub fn subscribers(&self) -> usize {
-        self.shared.count()
+        lock(&self.shared.state).subs.len()
     }
 
     /// Whether the upstream task is alive.
@@ -351,9 +492,10 @@ impl Hub {
             }
             if tokio::time::timeout(self.grace, changed).await.is_err() {
                 let mut state = lock(&self.shared.state);
-                if state.subs.is_empty() {
+                if state.subs.is_empty() && state.tee.is_empty() {
                     state.running = false;
                     state.epoch += 1;
+                    state.tee.forget_recent();
                     return;
                 }
             }
@@ -368,15 +510,22 @@ impl Hub {
             let epoch = {
                 let mut state = lock(&self.shared.state);
                 state.epoch += 1;
+                state.tee.forget_recent();
                 state.epoch
             };
             self.shared.bursting.store(true, Ordering::Relaxed);
             let shared = self.shared.clone();
             let mut pace = Pace::new();
-            let sink = Sink::new(move |frame| {
+            let mut sink = Sink::new(move |frame| {
                 let bursting = pace.on_frame(Instant::now());
                 shared.bursting.store(bursting, Ordering::Relaxed);
                 shared.publish(epoch, &frame)
+            });
+            sink.tap = Some(Tap {
+                target: Some((self.shared.clone(), epoch)),
+                framer: Framer::new(),
+                grace: self.grace,
+                decode_until: None,
             });
 
             let url = station::mirror(mirror);
@@ -391,6 +540,7 @@ impl Hub {
                 warn!(url, failures, %reason, "hub: stream unavailable, giving up");
                 let mut state = lock(&self.shared.state);
                 state.subs.clear(); // closes every subscriber
+                state.tee.close_all(); // ends every web listener's response
                 state.running = false;
                 state.epoch += 1;
                 drop(state);
@@ -796,9 +946,12 @@ mod tests {
         });
         let (hub, mut events) = Hub::new(source.clone(), IDLE_GRACE);
         let mut sub = hub.subscribe();
+        let mut web = hub.listen(10).unwrap();
         let started = tokio::time::Instant::now();
 
         assert_eq!(events.recv().await, Some(HubEvent::GaveUp));
+        assert_eq!(web_read(&mut web), None, "web response ended");
+        assert_eq!(hub.web_listeners(), 0);
         // Five attempts over all mirrors, with the 2 s, 5 s, 10 s, 10 s backoff between.
         assert_eq!(*lock(&source.tried), [0, 1, 2, 0, 1]);
         let took = started.elapsed();
@@ -829,6 +982,109 @@ mod tests {
         assert!(events.try_recv().is_err(), "must not give up");
         assert!(lock(&source.tried).len() > 10);
         assert_eq!(sub.pull(), Pull::Silence, "a gap, not an ended track");
+    }
+
+    /// A source that hands its tap to the test and then waits forever.
+    #[derive(Default)]
+    struct Tapped(StdMutex<Option<Tap>>);
+
+    #[async_trait]
+    impl Source for Tapped {
+        async fn run(&self, _mirror: usize, mut sink: Sink) -> Result<(), String> {
+            *lock(&self.0) = Some(sink.take_tap());
+            std::future::pending().await
+        }
+    }
+
+    /// Everything a web listener has queued right now; `None` once its response ended.
+    fn web_read(listener: &mut WebListener) -> Option<Vec<u8>> {
+        use futures_core::Stream;
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut got = Vec::new();
+        loop {
+            match Pin::new(&mut *listener).poll_next(&mut cx) {
+                Poll::Ready(Some(Ok(b))) => got.extend_from_slice(&b),
+                Poll::Ready(None) => return None,
+                Poll::Pending => return Some(got),
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn web_listeners_keep_the_upstream_open_up_to_the_cap() {
+        let source = Arc::new(Idle::default());
+        let (hub, _events) = Hub::new(source.clone(), IDLE_GRACE);
+        let a = hub.listen(2).expect("room");
+        let b = hub.listen(2).expect("room");
+        assert!(hub.listen(2).is_none(), "over the cap");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(hub.running());
+        assert_eq!((hub.web_listeners(), hub.subscribers()), (2, 0));
+        assert_eq!(source.started.load(Ordering::SeqCst), 1, "one upstream");
+
+        // A guild and the web share the one connection.
+        let guild = hub.subscribe();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(source.started.load(Ordering::SeqCst), 1);
+        drop(guild);
+        drop(a);
+        assert!(hub.listen(2).is_some(), "room again");
+        tokio::time::sleep(IDLE_GRACE * 3).await;
+        assert!(hub.running(), "a web listener alone keeps it open");
+        assert_eq!(hub.web_listeners(), 1);
+
+        drop(b);
+        tokio::time::sleep(IDLE_GRACE + Duration::from_secs(1)).await;
+        assert!(!hub.running(), "nobody left anywhere");
+        assert_eq!(source.dropped.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn the_tap_feeds_whole_frames_and_decodes_only_for_guilds() {
+        use crate::mp3::{test_frame, Header};
+        let grace = Duration::from_millis(300);
+        let source = Arc::new(Tapped::default());
+        let (hub, _events) = Hub::new(source.clone(), grace);
+        let mut web = hub.listen(10).unwrap();
+        let mut tap = loop {
+            tokio::task::yield_now().await;
+            if let Some(tap) = lock(&source.0).take() {
+                break tap;
+            }
+        };
+
+        // Half a frame from before the connection, then 40 frames in odd pieces.
+        let mut bytes = test_frame(false, 9)[100..].to_vec();
+        for i in 0..40u8 {
+            bytes.extend_from_slice(&test_frame(i % 2 == 0, i));
+        }
+        for piece in bytes.chunks(700) {
+            assert_eq!(tap.push(piece), Some(false), "web only: no decoding");
+        }
+        let got = web_read(&mut web).expect("still open");
+        // From the first whole frame on; the last one waits for the next header.
+        assert_eq!(got.len(), (418 + 417) * 20 - 417);
+        let mut pos = 0;
+        while pos < got.len() {
+            let h = Header::parse(&got[pos..]).expect("frame boundary");
+            pos += h.len;
+        }
+        assert_eq!(pos, got.len(), "whole frames only");
+
+        // A guild arrives: decoding is wanted, and stays wanted for the grace period
+        // after it left (a guild moving channels).
+        let guild = hub.subscribe();
+        assert_eq!(tap.push(&test_frame(false, 0)), Some(true));
+        drop(guild);
+        assert_eq!(tap.push(&test_frame(false, 0)), Some(true));
+        tokio::time::sleep(grace + Duration::from_millis(50)).await;
+        assert_eq!(tap.push(&test_frame(false, 0)), Some(false));
+
+        // Nobody left: the upstream stops and this connection's tap is stale.
+        drop(web);
+        tokio::time::sleep(grace * 2).await;
+        assert!(!hub.running());
+        assert_eq!(tap.push(&test_frame(false, 0)), None);
     }
 
     #[tokio::test]

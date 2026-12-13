@@ -562,6 +562,8 @@ name = "davinci-fm"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "bytes",
+ "futures-core",
  "pulldown-cmark",
  "reqwest",
  "rubato",
