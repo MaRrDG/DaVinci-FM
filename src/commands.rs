@@ -806,7 +806,7 @@ async fn dedications(
     let Some(guild_id) = cmd.guild_id else {
         return reply(ctx, cmd, &i18n::say(Key::GuildOnly, &[])).await;
     };
-    let Some(on) = switch_value(cmd, config) else {
+    let Some(on) = switch_value(ctx, cmd, config) else {
         return reply(ctx, cmd, &i18n::say(Key::DedicationsNeedPermission, &[])).await;
     };
     defer(ctx, cmd).await?;
@@ -819,20 +819,38 @@ async fn dedications(
     edit(ctx, cmd, &i18n::say(key, &[])).await
 }
 
-/// `stare:on|off` of a server switch, if the caller may flip it: server admins (Manage
-/// Server) and the bot owners.
-fn switch_value(cmd: &CommandInteraction, config: &Config) -> Option<bool> {
-    let allowed = config.is_owner(cmd.user.id.get())
-        || cmd
-            .member
-            .as_ref()
-            .and_then(|m| m.permissions)
-            .is_some_and(|p| p.manage_guild());
-    match str_option(cmd, names::STATE) {
+/// `stare:on|off` of a server switch (`/efect stare:`, `/dedicatie stare:`), if the caller
+/// may flip it: Administrator or Manage Server, the server's owner, and bot owners (the
+/// same rule as `/setari`, [`may_change_switches`]).
+fn switch_value(ctx: &Context, cmd: &CommandInteraction, config: &Config) -> Option<bool> {
+    switch_state(
+        str_option(cmd, names::STATE),
+        may_change_switches(ctx, cmd, config),
+    )
+}
+
+/// The pure part of [`switch_value`]: `on`/`off` when `allowed`, else nothing.
+pub fn switch_state(state: Option<&str>, allowed: bool) -> Option<bool> {
+    match state {
         Some(names::ON) if allowed => Some(true),
         Some(names::OFF) if allowed => Some(false),
         _ => None,
     }
+}
+
+/// Whether the caller may use `/setari` and flip `/efect stare:` and `/dedicatie stare:`:
+/// [`can_change_settings`] with the interaction's permissions, and `owner` being a bot
+/// owner (`OWNER_IDS`) or the server's owner (from the cache; not cached means not the
+/// owner, so admins still get in by their permissions).
+fn may_change_switches(ctx: &Context, cmd: &CommandInteraction, config: &Config) -> bool {
+    let perms = cmd.member.as_ref().and_then(|m| m.permissions);
+    let server_owner = cmd.guild_id.is_some_and(|guild_id| {
+        ctx.cache
+            .guild(guild_id)
+            .is_some_and(|g| g.owner_id == cmd.user.id)
+    });
+    let owner = config.is_owner(cmd.user.id.get()) || server_owner;
+    can_change_settings(perms, owner)
 }
 
 /// How long `/efect` may wait for the guild (a voice join can hold it for seconds)
@@ -851,9 +869,9 @@ async fn effect(
         return reply(ctx, cmd, &i18n::say(Key::GuildOnly, &[])).await;
     };
     let say = |key: Key| i18n::say(key, &[]);
-    // `/efect stare:on|off`: the server switch (admins and owners).
+    // `/efect stare:on|off`: the server switch (admins, the server's owner, bot owners).
     if str_option(cmd, names::STATE).is_some() {
-        let Some(on) = switch_value(cmd, config) else {
+        let Some(on) = switch_value(ctx, cmd, config) else {
             return reply(ctx, cmd, &say(Key::EffectsNeedPermission)).await;
         };
         defer(ctx, cmd).await?;
@@ -923,10 +941,11 @@ pub fn effect_refusal(refusal: Refusal) -> String {
     }
 }
 
-/// Who may use `/setari` (viewing included): members with Administrator or Manage Server
-/// in the interaction's permissions, and `owner` (a bot owner, `OWNER_IDS`, or the server's
-/// owner). Administrator is checked on its own, not trusted to come with Manage Server.
-/// No permissions in the payload (no member, a partial payload): refused.
+/// Who may use `/setari` (viewing included) and flip `/efect stare:` and
+/// `/dedicatie stare:`: members with Administrator or Manage Server in the interaction's
+/// permissions, and `owner` (a bot owner, `OWNER_IDS`, or the server's owner). Administrator
+/// is checked on its own, not trusted to come with Manage Server. No permissions in the
+/// payload (no member, a partial payload): refused.
 pub fn can_change_settings(perms: Option<Permissions>, owner: bool) -> bool {
     owner
         || perms.is_some_and(|p| {
@@ -993,13 +1012,7 @@ async fn settings(
     let Some(guild_id) = cmd.guild_id else {
         return reply(ctx, cmd, &i18n::say(Key::GuildOnly, &[])).await;
     };
-    let perms = cmd.member.as_ref().and_then(|m| m.permissions);
-    let server_owner = ctx
-        .cache
-        .guild(guild_id)
-        .is_some_and(|g| g.owner_id == cmd.user.id);
-    let owner = config.is_owner(cmd.user.id.get()) || server_owner;
-    if !can_change_settings(perms, owner) {
+    if !may_change_switches(ctx, cmd, config) {
         debug!(%guild_id, user_id = %cmd.user.id, "settings refused: not an admin");
         return reply(ctx, cmd, &i18n::say(Key::SettingsNeedPermission, &[])).await;
     }
@@ -1217,6 +1230,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn server_switches_flip_only_when_allowed() {
+        // Allowed: `on`/`off` flip the switch.
+        assert_eq!(switch_state(Some(names::ON), true), Some(true));
+        assert_eq!(switch_state(Some(names::OFF), true), Some(false));
+        // Not allowed: refused whatever was asked.
+        assert_eq!(switch_state(Some(names::ON), false), None);
+        assert_eq!(switch_state(Some(names::OFF), false), None);
+        // No option, or neither on nor off: nothing to flip.
+        assert_eq!(switch_state(None, true), None);
+        assert_eq!(switch_state(None, false), None);
+        assert_eq!(switch_state(Some("maybe"), true), None);
+    }
+
+    /// The rule behind `/setari`, `/efect stare:` and `/dedicatie stare:`.
     #[test]
     fn only_admins_and_owners_may_use_the_settings() {
         use Permissions as P;
