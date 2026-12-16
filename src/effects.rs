@@ -11,6 +11,10 @@
 //! The admission rules (radio playing, caller in the bot's channel, one clip at a time,
 //! guild and user cooldowns, owners skip the cooldowns) are pure functions here, so they
 //! are tested without Discord.
+//!
+//! One more clip lives in the same folder but not in the manifest: the jingle
+//! ([`JINGLE_FILE`], "Cumetrie schimbată") played when `/radio cumetrie:` switches station
+//! in a running session. `/efect` never offers it and it has no cooldown.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -36,6 +40,19 @@ const ID_MAX_CHARS: usize = 50;
 pub const DUCK: f32 = 0.35;
 /// One 20 ms frame.
 pub const FRAME: Duration = Duration::from_millis(20);
+/// The station-switch jingle's file in `EFFECTS_DIR` (not listed in the manifest).
+pub const JINGLE_FILE: &str = "cumetrie-schimbata.ogg";
+/// The jingle's id, for the logs only.
+pub const JINGLE_ID: &str = "cumetrie-schimbata";
+const JINGLE_LABEL: &str = "Cumetrie schimbată";
+
+/// Whether a `/radio` plays the station-switch jingle: only when it switched station in
+/// a running session, the jingle loaded (never with `EFFECTS=0`, which loads nothing),
+/// and the server has both its sound effects (`/efect stare:`) and the jingle
+/// (`/setari jingle:`) on.
+pub fn jingle_wanted(switched: bool, loaded: bool, effects_here: bool, jingle_here: bool) -> bool {
+    switched && loaded && effects_here && jingle_here
+}
 
 /// The radio track's volume for a guild volume `factor`: ducked while an effect plays,
 /// exactly `factor` otherwise (at 1.0 songbird goes back to passthrough).
@@ -98,10 +115,12 @@ impl Frames for Clip {
     }
 }
 
-/// Every clip listed in the manifest that loaded, in the manifest's order.
+/// Every clip listed in the manifest that loaded, in the manifest's order, and the
+/// station-switch jingle if it loaded.
 #[derive(Default)]
 pub struct Effects {
     list: Vec<Effect>,
+    jingle: Option<Effect>,
 }
 
 impl Effects {
@@ -111,18 +130,23 @@ impl Effects {
 
     #[cfg(test)]
     pub fn from_list(list: Vec<Effect>) -> Self {
-        Self { list }
+        Self { list, jingle: None }
     }
 
-    /// Reads `dir/effects.txt` and the files it names. Never fails: a missing manifest
-    /// means no effects, a bad line or file is logged and skipped.
+    /// Reads `dir/effects.txt` and the files it names, and the jingle. Never fails: a
+    /// missing manifest means no effects, a bad line or file is logged and skipped, a
+    /// missing or bad jingle means no jingle.
     pub fn load(dir: &Path) -> Self {
+        let jingle = load_jingle(dir);
         let manifest = dir.join(MANIFEST);
         let text = match std::fs::read_to_string(&manifest) {
             Ok(t) => t,
             Err(e) => {
                 warn!(path = %manifest.display(), error = %e, "no sound effects: cannot read the manifest");
-                return Self::none();
+                return Self {
+                    list: Vec::new(),
+                    jingle,
+                };
             }
         };
         let (entries, errors) = parse_manifest(&text);
@@ -153,20 +177,27 @@ impl Effects {
         }
         let bytes: usize = list
             .iter()
+            .chain(&jingle)
             .flat_map(|e| e.frames.iter())
             .map(|f| f.len())
             .sum();
         info!(
             count = list.len(),
+            jingle = jingle.is_some(),
             kb = bytes / 1024,
             dir = %dir.display(),
             "sound effects loaded"
         );
-        Self { list }
+        Self { list, jingle }
     }
 
     pub fn list(&self) -> &[Effect] {
         &self.list
+    }
+
+    /// The station-switch jingle, if it loaded. Never part of [`Effects::list`].
+    pub fn jingle(&self) -> Option<&Effect> {
+        self.jingle.as_ref()
     }
 
     #[cfg(test)]
@@ -197,6 +228,33 @@ impl Effects {
 
 fn fold(text: &str) -> String {
     moderation::fold(text.trim())
+}
+
+/// Reads `dir/cumetrie-schimbata.ogg`. Missing, unreadable, empty or too long: a warning
+/// and no jingle.
+fn load_jingle(dir: &Path) -> Option<Effect> {
+    let path = dir.join(JINGLE_FILE);
+    let frames = std::fs::read(&path)
+        .map_err(|e| format!("cannot read it: {e}"))
+        .and_then(|bytes| parse_ogg_opus(&bytes));
+    match frames {
+        Ok(frames) => {
+            let jingle = Effect::new(JINGLE_ID, JINGLE_LABEL, frames);
+            if jingle.frames.is_empty() {
+                warn!(file = %path.display(), "station-switch jingle has no audio, none played");
+                None
+            } else if jingle.duration() > MAX_LENGTH {
+                warn!(file = %path.display(), secs = jingle.duration().as_secs_f32(), "station-switch jingle longer than 15 s, none played");
+                None
+            } else {
+                Some(jingle)
+            }
+        }
+        Err(e) => {
+            warn!(file = %path.display(), "no station-switch jingle: {e}");
+            None
+        }
+    }
 }
 
 /// One manifest line.
@@ -581,7 +639,7 @@ mod tests {
         let mut files: Vec<String> = std::fs::read_dir(shipped_dir())
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|n| n != MANIFEST)
+            .filter(|n| n != MANIFEST && n != JINGLE_FILE)
             .collect();
         files.sort();
         let (entries, errors) =
@@ -590,6 +648,80 @@ mod tests {
         let mut listed: Vec<String> = entries.into_iter().map(|e| e.file).collect();
         listed.sort();
         assert_eq!(files, listed);
+    }
+
+    #[test]
+    fn shipped_jingle_loads_and_is_not_an_effect() {
+        let effects = Effects::load(&shipped_dir());
+        let jingle = effects.jingle().expect("jingle loads from effects/");
+        assert_eq!(jingle.id, JINGLE_ID);
+        // 48 kHz stereo 20 ms frames, 7 s (ffprobe: 7.0 s), at most 15 s.
+        let secs = jingle.duration().as_secs_f32();
+        assert!((6.5..=7.5).contains(&secs), "{secs} s");
+        assert!(jingle.duration() <= MAX_LENGTH);
+        assert!(jingle.frames().iter().all(|f| opus_samples(f) == Some(960)));
+        // Never offered by /efect: not in the manifest, the list, the lookup or autocomplete.
+        let manifest = std::fs::read_to_string(shipped_dir().join(MANIFEST)).unwrap();
+        assert!(!manifest.contains(JINGLE_FILE) && !manifest.contains(JINGLE_ID));
+        assert!(effects.list().iter().all(|e| e.id != JINGLE_ID));
+        assert!(effects.get(JINGLE_ID).is_none());
+        assert!(effects.suggest("cumetrie").is_empty());
+        assert!(effects.suggest("schimbata").is_empty());
+        // EFFECTS=0 loads nothing: no jingle either.
+        assert!(Effects::none().jingle().is_none());
+    }
+
+    #[test]
+    fn jingle_only_on_a_switch_with_everything_on() {
+        assert!(jingle_wanted(true, true, true, true));
+        // First /radio, a move or the same station: no switch, no jingle.
+        assert!(!jingle_wanted(false, true, true, true));
+        // EFFECTS=0 or a missing file: nothing loaded.
+        assert!(!jingle_wanted(true, false, true, true));
+        // `/efect stare:off` on the server.
+        assert!(!jingle_wanted(true, true, false, true));
+        // `/setari jingle:off` on the server.
+        assert!(!jingle_wanted(true, true, true, false));
+        assert!(!jingle_wanted(false, false, false, false));
+    }
+
+    #[test]
+    fn missing_or_bad_jingle_means_no_jingle_not_a_crash() {
+        let dir = std::env::temp_dir().join(format!(
+            "davinci-fm-jingle-{}-{:x}",
+            std::process::id(),
+            crate::i18n::random()
+        ));
+        // No folder at all.
+        assert!(Effects::load(&dir).jingle().is_none());
+        std::fs::create_dir_all(&dir).unwrap();
+        // A folder with a manifest but no jingle: the effects load, no jingle.
+        let mut good = page(7, &[&opus_head(2)]);
+        good.extend(page(7, &[b"OpusTags\0\0\0\0\0\0\0\0"]));
+        good.extend(page(7, &[&[0xFC, 1, 2, 3], &[0xFC, 4, 5]]));
+        std::fs::write(dir.join("good.ogg"), &good).unwrap();
+        std::fs::write(dir.join(MANIFEST), "good | good.ogg | Bun\n").unwrap();
+        let effects = Effects::load(&dir);
+        assert_eq!(effects.list().len(), 1);
+        assert!(effects.jingle().is_none());
+        // A broken jingle file: skipped.
+        std::fs::write(dir.join(JINGLE_FILE), b"not ogg at all").unwrap();
+        assert!(Effects::load(&dir).jingle().is_none());
+        // Headers but no audio: skipped.
+        let mut empty = page(7, &[&opus_head(2)]);
+        empty.extend(page(7, &[b"OpusTags\0\0\0\0\0\0\0\0"]));
+        std::fs::write(dir.join(JINGLE_FILE), &empty).unwrap();
+        assert!(Effects::load(&dir).jingle().is_none());
+        // A good one loads even without a manifest.
+        std::fs::write(dir.join(JINGLE_FILE), &good).unwrap();
+        std::fs::remove_file(dir.join(MANIFEST)).unwrap();
+        let effects = Effects::load(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(effects.list().is_empty());
+        assert_eq!(
+            effects.jingle().unwrap().duration(),
+            Duration::from_millis(40)
+        );
     }
 
     #[test]

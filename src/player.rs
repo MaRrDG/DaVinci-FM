@@ -17,14 +17,14 @@ use songbird::events::{Event, EventContext, EventHandler as VoiceEventHandler, T
 use songbird::tracks::{Track, TrackHandle};
 use songbird::{CoreEvent, Songbird};
 use tokio::sync::mpsc::UnboundedReceiver;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use crate::config::Config;
 use crate::db::Db;
 use crate::dedication::{self, Board, Dedication, Limited, Sent};
-use crate::effects::{self, Cooldowns, Effects, Refusal, Request};
+use crate::effects::{self, Cooldowns, Effect, Effects, Refusal, Request};
 use crate::hub::{self, HubEvent};
 use crate::i18n::{self, Key};
 use crate::radios::Radios;
@@ -87,6 +87,8 @@ struct PlayingEffect {
     /// Tells this effect's end events from those of an earlier one.
     seq: u64,
     track: TrackHandle,
+    /// The station-switch jingle rather than an `/efect` clip: its end starts no cooldown.
+    jingle: bool,
 }
 
 #[derive(Default)]
@@ -479,6 +481,16 @@ impl Player {
                 // The old station's hub closes its connection after its grace period
                 // unless somebody else listens to it.
                 self.start_stream(ctx, guild_id, session).await;
+                // "Cumetrie schimbată" over the new station, once its track is in place.
+                let g = guild_id.get();
+                if effects::jingle_wanted(
+                    switched,
+                    self.effects.jingle().is_some(),
+                    self.store.effects(g),
+                    self.store.jingle(g),
+                ) {
+                    self.play_jingle(guild_id, session).await;
+                }
             }
             if session.text_channel != text_channel && can_post {
                 if let Some(old) = session.message_id.take() {
@@ -984,23 +996,84 @@ impl Player {
         let (Some(session), Some(call)) = (session, self.songbird.get(guild_id)) else {
             return EffectOutcome::Refused(Refusal::NotPlaying);
         };
-        let input = match effect.input() {
+        let call = call.lock().await;
+        // From here on nothing is awaited.
+        if !self.start_clip(guild_id, session, call, effect, false) {
+            return EffectOutcome::Failed;
+        }
+        let now = Instant::now();
+        lock_std(&self.effect_cooldowns).started(
+            guild_id.get(),
+            user.get(),
+            now,
+            effect.duration(),
+        );
+        // The user's choice is the effect id from the manifest, never free text.
+        info!(%guild_id, effect = %effect.id, owner, "effect playing");
+        EffectOutcome::Started(effect.label.clone())
+    }
+
+    /// The "Cumetrie schimbată" jingle over the station `play` just switched to (the
+    /// caller checked [`effects::jingle_wanted`]). An `/efect` clip still playing is
+    /// stopped first: the switch is the newer request. No `/efect` cooldown is checked
+    /// or started, and a stopped clip's guild cooldown counts from now.
+    ///
+    /// Same locking as [`Player::play_effect`]: the caller holds the slot lock, the only
+    /// await is taking the call's lock, before anything is changed.
+    async fn play_jingle(self: &Arc<Self>, guild_id: GuildId, session: &mut Session) {
+        let (Some(jingle), Some(call)) = (self.effects.jingle(), self.songbird.get(guild_id))
+        else {
+            return;
+        };
+        if session.track.is_none() {
+            return; // the new station's track did not start: nothing to play over
+        }
+        let call = call.lock().await;
+        // From here on nothing is awaited.
+        if let Some(old) = session.effect.take() {
+            // Its end event and fallback timer carry its own `seq`, so they find the
+            // jingle's in its place and leave the volumes alone.
+            let _ = old.track.stop();
+            if !old.jingle {
+                lock_std(&self.effect_cooldowns).ended(guild_id.get(), Instant::now());
+            }
+        }
+        if self.start_clip(guild_id, session, call, jingle, true) {
+            info!(%guild_id, "jingle playing");
+        }
+    }
+
+    /// Starts `clip` as a second track on the guild's call, with the radio ducked to
+    /// [`effects::DUCK`] until [`Player::on_effect_ended`] (its end event, or a timer
+    /// should that never come). `session.effect` must be empty.
+    ///
+    /// Synchronous: the caller holds the slot lock and hands over the call's lock, so
+    /// nothing is awaited from the first change on. `false`: nothing started and the
+    /// radio is at the guild's volume.
+    fn start_clip(
+        self: &Arc<Self>,
+        guild_id: GuildId,
+        session: &mut Session,
+        mut call: MutexGuard<'_, songbird::Call>,
+        clip: &Effect,
+        jingle: bool,
+    ) -> bool {
+        let level = self.store.volume(guild_id.get());
+        let input = match clip.input() {
             Ok(input) => input,
             Err(e) => {
-                warn!(%guild_id, effect = %effect.id, error = %e, "cannot build the effect input");
-                return EffectOutcome::Failed;
+                warn!(%guild_id, effect = %clip.id, error = %e, "cannot build the effect input");
+                apply_volumes(guild_id, session, level);
+                return false;
             }
         };
-        let mut call = call.lock().await;
-        // From here on nothing is awaited.
-        let level = self.store.volume(guild_id.get());
         let factor = voice::volume_factor(level);
         // Duck first, so the clip never starts over the radio at full volume.
         if let Some(radio) = &session.track {
             let _ = radio.set_volume(effects::radio_volume(factor, true));
         }
         // A second live track: songbird stops forwarding the hub's frames for this guild
-        // and decodes, mixes and re-encodes both until the effect ends.
+        // and decodes, mixes and re-encodes both until the clip ends.
         let handle = call.play(Track::from(input).volume(factor));
         drop(call);
         let seq = self.effect_seq.fetch_add(1, Ordering::Relaxed);
@@ -1015,31 +1088,31 @@ impl Player {
             handle.add_event(Event::Track(TrackEvent::Error), ended),
         ];
         if results.iter().any(Result::is_err) {
-            warn!(%guild_id, effect = %effect.id, "could not attach effect events");
+            warn!(%guild_id, effect = %clip.id, "could not attach effect events");
             let _ = handle.stop();
             apply_volumes(guild_id, session, level);
-            return EffectOutcome::Failed;
+            return false;
         }
-        session.effect = Some(PlayingEffect { seq, track: handle });
+        session.effect = Some(PlayingEffect {
+            seq,
+            track: handle,
+            jingle,
+        });
         apply_volumes(guild_id, session, level);
-        let now = Instant::now();
-        let length = effect.duration();
-        lock_std(&self.effect_cooldowns).started(guild_id.get(), user.get(), now, length);
         // Should the end event never come (track stuck, events lost), the radio is
         // brought back up shortly after the clip's length anyway.
+        let length = clip.duration();
         let player = Arc::clone(self);
         let session_id = session.id;
         tokio::spawn(async move {
             tokio::time::sleep(length + EFFECT_GRACE).await;
             player.on_effect_ended(guild_id, session_id, seq).await;
         });
-        // The user's choice is the effect id from the manifest, never free text.
-        info!(%guild_id, effect = %effect.id, owner, "effect playing");
-        EffectOutcome::Started(effect.label.clone())
+        true
     }
 
     /// The effect `seq` ended, errored, was stopped, or its time ran out: the radio goes
-    /// back to the guild's volume and the guild's cooldown starts.
+    /// back to the guild's volume and, for an `/efect` clip, the guild's cooldown starts.
     async fn on_effect_ended(&self, guild_id: GuildId, session_id: u64, seq: u64) {
         let slot = self.slot(guild_id);
         let mut slot = slot.lock().await;
@@ -1047,15 +1120,38 @@ impl Player {
             return;
         };
         if session.effect.as_ref().is_none_or(|e| e.seq != seq) {
-            return; // handled already (End after Error, or the fallback timer)
+            return; // handled already (End after Error, the fallback timer, or replaced)
         }
-        if let Some(effect) = session.effect.take() {
-            // Nothing to do when it ended by itself; stops it when the timer fired first.
+        let Some(effect) = session.effect.take() else {
+            return;
+        };
+        // Nothing to do when it ended by itself; stops it when the timer fired first.
+        let _ = effect.track.stop();
+        apply_volumes(guild_id, session, self.store.volume(guild_id.get()));
+        if !effect.jingle {
+            lock_std(&self.effect_cooldowns).ended(guild_id.get(), Instant::now());
+        }
+        debug!(%guild_id, jingle = effect.jingle, "effect ended, radio volume restored");
+    }
+
+    /// `/setari jingle:on|off`. Turning it off stops the jingle if it is playing.
+    pub async fn set_jingle(&self, guild_id: GuildId, on: bool) {
+        self.store.set_jingle(guild_id.get(), on);
+        info!(%guild_id, on, "jingle switched");
+        if on {
+            return;
+        }
+        let slot = self.slot(guild_id);
+        let slot = slot.lock().await;
+        if let Some(effect) = slot
+            .session
+            .as_ref()
+            .and_then(|s| s.effect.as_ref())
+            .filter(|e| e.jingle)
+        {
+            // Its end event restores the radio's volume.
             let _ = effect.track.stop();
         }
-        apply_volumes(guild_id, session, self.store.volume(guild_id.get()));
-        lock_std(&self.effect_cooldowns).ended(guild_id.get(), Instant::now());
-        debug!(%guild_id, "effect ended, radio volume restored");
     }
 
     /// `/efect stare:on|off`. Turning them off stops an effect that is playing.

@@ -54,6 +54,9 @@ keys! {
     EffectPlaying, EffectsOffGlobal, EffectsOffHere, EffectNotPlaying, EffectNotInChannel,
     EffectBusy, EffectGuildCooldown, EffectUserCooldown, EffectUnknown, EffectUsage,
     EffectFailed, EffectsTurnedOn, EffectsTurnedOff, EffectsNeedPermission,
+    // Server settings (`/setari`).
+    CmdSettings, OptJingle, SettingsNeedPermission, SettingsView, SettingOffEverywhere,
+    SettingJingleNeedsEffects, JingleTurnedOn, JingleTurnedOff,
 }
 
 impl Key {
@@ -407,6 +410,28 @@ impl Key {
             EffectsTurnedOn => &["Efectele sonore sunt pornite pe acest server."],
             EffectsTurnedOff => &["Efectele sonore sunt oprite pe acest server."],
             EffectsNeedPermission => &["Doar cine are permisiunea Manage Server poate porni sau opri efectele. Roagă un administrator."],
+
+            CmdSettings => &["Setările serverului: ce e pornit și ce e oprit (doar adminii)"],
+            OptJingle => &["on sau off: cântecelul «Cumetrie schimbată» când schimbi postul"],
+            SettingsNeedPermission => &[
+                "Doar adminii serverului pot umbla la setări. Patronul hotărăște, nu clientul de la masă.",
+            ],
+            // `{j}` jingle, `{e}` effects, `{d}` dedications: each one of `on`, `off`,
+            // [`SettingOffEverywhere`] or (jingle) [`SettingJingleNeedsEffects`].
+            SettingsView => &["Setările serverului:
+· Cântecelul «Cumetrie schimbată» când schimbi postul: {j}
+· Efecte sonore (`/efect`): {e}
+· Dedicații (`/dedicatie`): {d}
+· Volum: {n}%
+Se schimbă cu `/setari jingle:`, `/efect stare:`, `/dedicatie stare:` și `/volum`."],
+            SettingOffEverywhere => &["off pe toate serverele, momentan"],
+            SettingJingleNeedsEffects => &["on, dar se aude doar cu efectele pornite"],
+            JingleTurnedOn => &[
+                "Cântecelul «Cumetrie schimbată» e pornit pe acest server: se aude când schimbi postul cu `/radio cumetrie:`.",
+            ],
+            JingleTurnedOff => &[
+                "Cântecelul «Cumetrie schimbată» e oprit pe acest server. Postul se schimbă în liniște.",
+            ],
         }
     }
 }
@@ -793,6 +818,8 @@ mod tests {
             Key::OptSound,
             Key::OptEffectState,
             Key::OptStation,
+            Key::CmdSettings,
+            Key::OptJingle,
         ] {
             let n = plain(key).chars().count();
             assert!((1..=100).contains(&n), "{key:?}: {n} chars");

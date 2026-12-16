@@ -49,6 +49,10 @@ pub mod names {
     pub const WHICH: &str = "care";
     pub const EFFECT: &str = "efect";
     pub const SOUND: &str = "sunet";
+    /// Server settings, admins only.
+    pub const SETTINGS: &str = "setari";
+    /// `/setari`'s station-switch jingle switch (`on`/`off` choices).
+    pub const JINGLE: &str = "jingle";
 }
 
 /// Stored dedications offered to `/sterge-dedicatie care:` (Discord takes 25 at most).
@@ -66,11 +70,25 @@ fn option(kind: CommandOptionType, name: &str, description: Key) -> CreateComman
     CreateCommandOption::new(kind, name, i18n::plain(description))
 }
 
-/// The on/off option of a server switch (`/dedicatie stare:`, `/efect stare:`).
-fn state_option(description: Key) -> CreateCommandOption {
-    option(CommandOptionType::String, names::STATE, description)
+/// An on/off option named `name` (choices `on` and `off`).
+fn switch_option(name: &str, description: Key) -> CreateCommandOption {
+    option(CommandOptionType::String, name, description)
         .add_string_choice(i18n::plain(Key::StateOn), names::ON)
         .add_string_choice(i18n::plain(Key::StateOff), names::OFF)
+}
+
+/// The on/off option of a server switch (`/dedicatie stare:`, `/efect stare:`).
+fn state_option(description: Key) -> CreateCommandOption {
+    switch_option(names::STATE, description)
+}
+
+/// `/setari`: the server's settings, for its admins only. Discord hides it from members
+/// without Manage Server (`default_member_permissions`; server admins can change that in
+/// Integrations, so the handler checks again: [`can_change_settings`]).
+fn settings_command() -> CreateCommand {
+    command(names::SETTINGS, Key::CmdSettings)
+        .default_member_permissions(Permissions::MANAGE_GUILD)
+        .add_option(switch_option(names::JINGLE, Key::OptJingle))
 }
 
 /// `/efect`: `sunet` is a fixed list of the loaded effects (label shown, id sent back),
@@ -124,6 +142,7 @@ pub fn definitions(effects: &Effects) -> Vec<CreateCommand> {
             )
             .add_option(state_option(Key::OptState)),
         effect_command(effects),
+        settings_command(),
     ]
 }
 
@@ -174,6 +193,7 @@ pub async fn handle(
         names::DEDICATION => dedicate(ctx, cmd, player, config).await,
         names::REMOVE => remove(ctx, cmd, player, config).await,
         names::EFFECT => effect(ctx, cmd, player, config).await,
+        names::SETTINGS => settings(ctx, cmd, player, config).await,
         other => {
             debug!(command = other, "unknown command");
             Ok(())
@@ -903,6 +923,116 @@ pub fn effect_refusal(refusal: Refusal) -> String {
     }
 }
 
+/// Who may use `/setari` (viewing included): members with Administrator or Manage Server
+/// in the interaction's permissions, and `owner` (a bot owner, `OWNER_IDS`, or the server's
+/// owner). Administrator is checked on its own, not trusted to come with Manage Server.
+/// No permissions in the payload (no member, a partial payload): refused.
+pub fn can_change_settings(perms: Option<Permissions>, owner: bool) -> bool {
+    owner
+        || perms.is_some_and(|p| {
+            p.contains(Permissions::ADMINISTRATOR) || p.contains(Permissions::MANAGE_GUILD)
+        })
+}
+
+/// What `/setari` shows: this server's switches and whether the bot allows them at all.
+#[derive(Debug, Clone, Copy)]
+pub struct SettingsView {
+    /// `/setari jingle:` here.
+    pub jingle: bool,
+    /// The jingle loaded (`EFFECTS` on and the file in `EFFECTS_DIR`).
+    pub jingle_available: bool,
+    /// `/efect stare:` here.
+    pub effects: bool,
+    /// `EFFECTS` (on unless `0`).
+    pub effects_global: bool,
+    /// `/dedicatie stare:` here.
+    pub dedications: bool,
+    /// `DEDICATIONS` (on unless `0`).
+    pub dedications_global: bool,
+    pub volume: u16,
+}
+
+/// The `/setari` answer.
+pub fn settings_text(v: &SettingsView) -> String {
+    let on_off = |on: bool| i18n::plain(if on { Key::StateOn } else { Key::StateOff });
+    let switch = |here: bool, global: bool| {
+        if global {
+            on_off(here)
+        } else {
+            i18n::plain(Key::SettingOffEverywhere)
+        }
+    };
+    let jingle = if !v.jingle_available {
+        i18n::plain(Key::SettingOffEverywhere)
+    } else if v.jingle && !v.effects {
+        // It plays only with the server's effects on.
+        i18n::plain(Key::SettingJingleNeedsEffects)
+    } else {
+        on_off(v.jingle)
+    };
+    i18n::say(
+        Key::SettingsView,
+        &[
+            ("j", jingle),
+            ("e", switch(v.effects, v.effects_global)),
+            ("d", switch(v.dedications, v.dedications_global)),
+            ("n", &v.volume.to_string()),
+        ],
+    )
+}
+
+/// `/setari`: shows this server's settings; `/setari jingle:on|off` switches the
+/// station-switch jingle. Admins (Administrator or Manage Server), the server's owner and
+/// the bot owners only, viewing included. Every answer is only for the caller.
+async fn settings(
+    ctx: &Context,
+    cmd: &CommandInteraction,
+    player: &Arc<Player>,
+    config: &Config,
+) -> serenity::Result<()> {
+    let Some(guild_id) = cmd.guild_id else {
+        return reply(ctx, cmd, &i18n::say(Key::GuildOnly, &[])).await;
+    };
+    let perms = cmd.member.as_ref().and_then(|m| m.permissions);
+    let server_owner = ctx
+        .cache
+        .guild(guild_id)
+        .is_some_and(|g| g.owner_id == cmd.user.id);
+    let owner = config.is_owner(cmd.user.id.get()) || server_owner;
+    if !can_change_settings(perms, owner) {
+        debug!(%guild_id, user_id = %cmd.user.id, "settings refused: not an admin");
+        return reply(ctx, cmd, &i18n::say(Key::SettingsNeedPermission, &[])).await;
+    }
+    let jingle = match str_option(cmd, names::JINGLE) {
+        Some(names::ON) => Some(true),
+        Some(names::OFF) => Some(false),
+        _ => None,
+    };
+    if let Some(on) = jingle {
+        // Turning it off may wait for the guild (a voice join holds it): defer first.
+        defer(ctx, cmd).await?;
+        player.set_jingle(guild_id, on).await;
+        let key = if on {
+            Key::JingleTurnedOn
+        } else {
+            Key::JingleTurnedOff
+        };
+        return edit(ctx, cmd, &i18n::say(key, &[])).await;
+    }
+    let g = guild_id.get();
+    let store = player.store();
+    let view = SettingsView {
+        jingle: store.jingle(g),
+        jingle_available: config.effects_enabled && player.effects().jingle().is_some(),
+        effects: store.effects(g),
+        effects_global: config.effects_enabled,
+        dedications: store.dedications(g),
+        dedications_global: player.board().switches().enabled,
+        volume: store.volume(g),
+    };
+    reply(ctx, cmd, &settings_text(&view)).await
+}
+
 /// `/sterge-dedicatie care:<id>` (owners): the stored row is marked removed, and the
 /// dedication leaves the website, the status and its guild's Live message at once.
 async fn remove(
@@ -1037,6 +1167,159 @@ mod tests {
     }
 
     #[test]
+    fn settings_command_is_hidden_from_non_admins() {
+        let json = serde_json::to_value(definitions(&shipped())).unwrap();
+        let settings = json
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "setari")
+            .unwrap()
+            .clone();
+        // Discord shows it only to members with Manage Server (Administrator implies it).
+        assert_eq!(
+            settings["default_member_permissions"],
+            Permissions::MANAGE_GUILD.bits().to_string()
+        );
+        assert_eq!(settings["default_member_permissions"], "32");
+        // Servers only, never in DMs.
+        assert_eq!(settings["contexts"], serde_json::json!([0]));
+        let options = settings["options"].as_array().unwrap();
+        assert_eq!(options.len(), 1);
+        let jingle = &options[0];
+        assert_eq!(
+            (&jingle["name"], &jingle["type"]),
+            (&"jingle".into(), &3.into())
+        );
+        // Optional: plain `/setari` shows the settings.
+        assert!(jingle.get("required").is_none_or(|r| r == false));
+        let choices: Vec<(&str, &str)> = jingle["choices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| (c["name"].as_str().unwrap(), c["value"].as_str().unwrap()))
+            .collect();
+        assert_eq!(choices, [("on", "on"), ("off", "off")]);
+        assert_eq!(
+            jingle["description"],
+            "on sau off: cântecelul «Cumetrie schimbată» când schimbi postul"
+        );
+        // The other commands stay open to everyone, as before.
+        for c in json.as_array().unwrap() {
+            if c["name"] != "setari" {
+                assert!(
+                    c.get("default_member_permissions")
+                        .is_none_or(serde_json::Value::is_null),
+                    "{}",
+                    c["name"]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_admins_and_owners_may_use_the_settings() {
+        use Permissions as P;
+        // Administrator alone (not trusted to come with Manage Server), Manage Server alone.
+        assert!(can_change_settings(Some(P::ADMINISTRATOR), false));
+        assert!(can_change_settings(Some(P::MANAGE_GUILD), false));
+        assert!(can_change_settings(
+            Some(P::MANAGE_GUILD | P::SEND_MESSAGES),
+            false
+        ));
+        assert!(can_change_settings(Some(P::all()), false));
+        // Bot owners (`OWNER_IDS`) and the server's owner, whatever the payload says.
+        assert!(can_change_settings(None, true));
+        assert!(can_change_settings(Some(P::empty()), true));
+        // A plain member, other moderation rights, or no permissions in the payload: no.
+        assert!(!can_change_settings(None, false));
+        assert!(!can_change_settings(Some(P::empty()), false));
+        assert!(!can_change_settings(
+            Some(P::VIEW_CHANNEL | P::SEND_MESSAGES | P::CONNECT | P::SPEAK),
+            false
+        ));
+        for other in [
+            P::MANAGE_CHANNELS,
+            P::MANAGE_MESSAGES,
+            P::MANAGE_ROLES,
+            P::MANAGE_WEBHOOKS,
+            P::MANAGE_NICKNAMES,
+            P::MANAGE_GUILD_EXPRESSIONS,
+            P::MANAGE_EVENTS,
+            P::MANAGE_THREADS,
+            P::KICK_MEMBERS,
+            P::BAN_MEMBERS,
+            P::MODERATE_MEMBERS,
+            P::MOVE_MEMBERS,
+            P::MUTE_MEMBERS,
+            P::VIEW_AUDIT_LOG,
+        ] {
+            assert!(!can_change_settings(Some(other), false), "{other:?}");
+        }
+        let everything_but = P::all() - P::ADMINISTRATOR - P::MANAGE_GUILD;
+        assert!(!can_change_settings(Some(everything_but), false));
+        // The refusal is Romanian and says who may.
+        assert!(i18n::plain(Key::SettingsNeedPermission)
+            .starts_with("Doar adminii serverului pot umbla la setări."));
+    }
+
+    #[test]
+    fn settings_show_every_switch() {
+        let all_on = SettingsView {
+            jingle: true,
+            jingle_available: true,
+            effects: true,
+            effects_global: true,
+            dedications: true,
+            dedications_global: true,
+            volume: 100,
+        };
+        let text = settings_text(&all_on);
+        assert!(
+            text.contains("«Cumetrie schimbată» când schimbi postul: on\n"),
+            "{text}"
+        );
+        assert!(text.contains("(`/efect`): on\n"), "{text}");
+        assert!(text.contains("(`/dedicatie`): on\n"), "{text}");
+        assert!(text.contains("Volum: 100%"), "{text}");
+        assert!(text.contains("`/setari jingle:`"), "{text}");
+
+        let off_here = SettingsView {
+            jingle: false,
+            dedications: false,
+            volume: 70,
+            ..all_on
+        };
+        let text = settings_text(&off_here);
+        assert!(text.contains("postul: off\n"), "{text}");
+        assert!(text.contains("(`/dedicatie`): off\n"), "{text}");
+        assert!(text.contains("(`/efect`): on\n"), "{text}");
+        assert!(text.contains("Volum: 70%"), "{text}");
+
+        // The jingle plays only with the server's effects on: said so.
+        let effects_off = SettingsView {
+            effects: false,
+            ..all_on
+        };
+        let text = settings_text(&effects_off);
+        assert!(
+            text.contains("postul: on, dar se aude doar cu efectele pornite\n"),
+            "{text}"
+        );
+        assert!(text.contains("(`/efect`): off\n"), "{text}");
+
+        // EFFECTS=0 (or no jingle file), DEDICATIONS=0: off everywhere.
+        let global_off = SettingsView {
+            jingle_available: false,
+            effects_global: false,
+            dedications_global: false,
+            ..all_on
+        };
+        let text = settings_text(&global_off);
+        assert_eq!(text.matches("off pe toate serverele").count(), 3, "{text}");
+    }
+
+    #[test]
     fn effect_refusals_say_why_and_how_long() {
         let line = effect_refusal(Refusal::GuildCooldown(Duration::from_millis(12_300)));
         assert!(line.contains("13s"), "{line}");
@@ -1073,7 +1356,8 @@ mod tests {
                 "ajutor",
                 "volum",
                 "dedicatie",
-                "efect"
+                "efect",
+                "setari"
             ]
         );
         // No localizations anywhere: every client sees the Romanian names.
@@ -1100,7 +1384,7 @@ mod tests {
             assert!(!desc.is_empty() && desc.chars().count() <= 100, "{name}");
             let opts = c["options"].as_array().map_or(0, Vec::len);
             let expected = match name {
-                "radio" | "volum" => 1,
+                "radio" | "volum" | "setari" => 1,
                 "dedicatie" => 3,
                 "efect" => 2,
                 _ => 0,

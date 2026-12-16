@@ -196,7 +196,8 @@ async fn run(config: Arc<Config>) -> ExitCode {
         board.clone(),
         config.retention_days,
     ));
-    // Sound effects for /efect, read once into memory (about 1 MB). Never fatal.
+    // Sound effects for /efect and the station-switch jingle, read once into memory
+    // (about 1.2 MB). Never fatal. EFFECTS=0 loads neither.
     let effects = Arc::new(if config.web_only || !config.effects_enabled {
         effects::Effects::none()
     } else {
@@ -205,6 +206,7 @@ async fn run(config: Arc<Config>) -> ExitCode {
     info!(
         enabled = config.effects_enabled,
         loaded = effects.list().len(),
+        jingle = effects.jingle().is_some(),
         guild_cooldown_secs = config.effect_limits.guild.as_secs(),
         user_cooldown_secs = config.effect_limits.user.as_secs(),
         "sound effects (/efect, EFFECTS=0 disables)"

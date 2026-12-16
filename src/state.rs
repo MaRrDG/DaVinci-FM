@@ -1,7 +1,8 @@
 //! Small persistent state (`STATE_FILE`, a JSON file): what survives a restart.
 //!
 //! Per guild: where the bot was playing (voice and text channel), the volume and whether
-//! dedications and sound effects are on, and the station (`/radio cumetrie:`) it last chose.
+//! dedications, sound effects and the station-switch jingle are on, and the station
+//! (`/radio cumetrie:`) it last chose.
 //! Written atomically (temp file + rename) on every change. A missing, corrupt or unwritable
 //! file only costs persistence: the bot logs a warning and carries on with what it has in
 //! memory.
@@ -34,6 +35,9 @@ struct GuildState {
     dedications: bool,
     #[serde(default = "yes")]
     effects: bool,
+    /// `/setari jingle:`: the "Cumetrie schimbată" jingle on a station switch.
+    #[serde(default = "yes")]
+    jingle: bool,
     /// The station last chosen here (an id from stations.txt).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     station: Option<String>,
@@ -54,6 +58,7 @@ impl Default for GuildState {
             volume: DEFAULT_VOLUME,
             dedications: true,
             effects: true,
+            jingle: true,
             station: None,
         }
     }
@@ -202,6 +207,16 @@ impl Store {
 
     pub fn set_effects(&self, guild: u64, on: bool) {
         self.update(guild, |g| g.effects = on);
+    }
+
+    /// `/setari jingle:on|off`: the station-switch jingle (on unless the server's admins
+    /// turned it off).
+    pub fn jingle(&self, guild: u64) -> bool {
+        self.get(guild).jingle
+    }
+
+    pub fn set_jingle(&self, guild: u64, on: bool) {
+        self.update(guild, |g| g.jingle = on);
     }
 
     /// The station (`stations.txt` id) this guild last chose; `None` before its first
@@ -371,8 +386,9 @@ mod tests {
             })
         );
         assert_eq!((store.volume(5), store.dedications(5)), (100, true));
-        // Files from before /efect: effects on.
+        // Files from before /efect: effects on. From before /setari: the jingle on.
         assert!(store.effects(5) && store.effects(6));
+        assert!(store.jingle(5) && store.jingle(6));
         assert_eq!(store.volume(6), 20);
     }
 
@@ -423,6 +439,40 @@ mod tests {
         store.set_effects(8, false);
         store.remove_guild(8);
         assert!(Store::open(&dir.file()).effects(8));
+    }
+
+    #[test]
+    fn jingle_switch_persists() {
+        let dir = TempDir::new("jingle");
+        // A file from before /setari: no `jingle` field.
+        std::fs::write(
+            dir.file(),
+            r#"{"version":1,"guilds":{"5":{"volume":70,"effects":false}}}"#,
+        )
+        .unwrap();
+        let store = Store::open(&dir.file());
+        assert!(store.jingle(5), "old files: on");
+        assert!(store.jingle(8), "on by default");
+        assert!(!store.effects(5));
+        store.set_jingle(8, false);
+        store.set_volume(9, 70);
+        drop(store);
+        let store = Store::open(&dir.file());
+        assert!(!store.jingle(8));
+        // Independent of the other switches.
+        assert!(store.effects(8) && store.dedications(8));
+        assert!(store.jingle(9) && store.jingle(5));
+        let json = std::fs::read_to_string(dir.file()).unwrap();
+        assert!(json.contains("\"jingle\": false"), "{json}");
+        // Back on: the guild's entry is back to defaults and dropped from the file.
+        store.set_jingle(8, true);
+        let json = std::fs::read_to_string(dir.file()).unwrap();
+        assert!(!json.contains("\"8\""), "{json}");
+        assert!(Store::open(&dir.file()).jingle(8));
+        // Leaving the guild forgets the switch.
+        store.set_jingle(8, false);
+        store.remove_guild(8);
+        assert!(Store::open(&dir.file()).jingle(8));
     }
 
     #[test]

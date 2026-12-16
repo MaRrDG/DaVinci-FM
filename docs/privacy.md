@@ -1,6 +1,6 @@
 # DaVinci FM — Privacy Policy
 
-_Last updated: 2026-12-13_
+_Last updated: 2026-12-16_
 
 DaVinci FM ("the bot") is designed to collect as little as possible.
 
@@ -19,6 +19,7 @@ The bot keeps two things on its server.
 - the **server ID**;
 - while the radio is playing there: the **voice channel ID** and the **text channel ID** of that session, so the bot can come back after a restart;
 - the server's **volume** setting, and whether **dedications** or **sound effects** were turned off by its admins;
+- whether the **"Cumetrie schimbată" jingle** (played when the station is switched) was turned off by its admins (`/setari`);
 - the **station** last chosen there with `/radio cumetrie:` (its short name from the bot's station list), so the next `/radio` and a restart play the same one.
 
 The channel IDs are deleted when the session ends (`/stop`, the bot leaving an empty channel, being disconnected, a stream failure); the volume, switches and station stay until the bot leaves the server. The whole entry is deleted when the bot is removed from the server. No user IDs, names or message texts are written to this file.
